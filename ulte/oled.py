@@ -87,7 +87,9 @@ class Panel:
     def ready(self):
         return bool(self.screens)
 
-    def render(self, state, *, phase=0, locating=False, adoption="", active=False, progress=0):
+    def render(
+        self, state, *, phase=0, locating=False, locate_phase=0, adoption="", active=False, progress=0
+    ):
         if not self.ready:
             return None
         scene = state.scene
@@ -160,10 +162,11 @@ class Panel:
                 label("SPEED", 90, x=17)
             elif page in (5, 9):
                 total = (state.rx + state.tx) / 1024**3
-                label("01-30", 66, 1)
-                label(f"{total:.2f} GB" if total < 10 else f"{total:.1f} GB", 82, 2)
+                label("01-30" if state.source == "mock" else "USAGE", 66, 1)
+                value = f"{total:.2f} GB" if total < 10 else f"{total:.1f} GB"
+                label(value if state.usage_period else "--", 82, 2)
             else:
-                label("LTE", 97)
+                label(state.rat or "--", 97)
         elif page == 37:
             x, first, second = sim_message[scene]
             rectangle(0, 67, 80, 50)
@@ -171,6 +174,6 @@ class Panel:
             label(second, 77, x=2)
         elif page == 10:
             rectangle(12, 81, round(min(100, max(0, progress)) * 42 / 100), 2, True)
-        if locating and phase % 2 == 0:
+        if locating and locate_phase % 2 == 0:
             pixels = bytearray(b ^ 255 for b in pixels)
         return page, bytes(pixels)

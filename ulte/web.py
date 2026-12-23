@@ -1,4 +1,4 @@
-"""LAN-only HTTPS console. Static assets are bundled, the OEM frame is authenticated."""
+"""LAN HTTP console with a public, read-only OLED view and authenticated management."""
 
 import asyncio
 import base64
@@ -7,71 +7,36 @@ import ipaddress
 import json
 import re
 import secrets
-import ssl
 import time
 from dataclasses import asdict
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from aiohttp import web
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import NameOID
 
 from . import FIRMWARE, HOST, MODEL, VERSION, auth
-from .modem import PLAYLIST, SCENES
-from .oled import SHA
+from .modem import PLAYLIST, SCENES, MockModem
 from .store import atomic
 
 STATIC = Path(__file__).parent / "static"
 BODY = web.RequestKey("body", dict)
+PRIVATE_LANS = tuple(
+    ipaddress.ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+)
+GUEST_PATHS = frozenset({"/", "/oled", "/style.css", "/app.js", "/api/oled"})
+
+
+def lan_client(remote, network):
+    """Only the actual TCP peer counts, including clients routed between private VLANs."""
+    if not remote:
+        return False
+    ip = ipaddress.ip_address(remote)
+    return ip in network or any(ip in net for net in PRIVATE_LANS)
 
 
 def reset_password(directory):
     password = secrets.token_urlsafe(16)
     atomic(directory / "admin.hash", auth.hash_password(password).encode())
     print("仅在本机终端显示 · admin 密码", password, flush=True)
-
-
-def tls(directory, ip):
-    path = directory / "https.pem"
-    regenerate = True
-    now = datetime.now(UTC)
-    address = x509.IPAddress(ipaddress.ip_address(ip))
-    if path.exists():
-        cert = x509.load_pem_x509_certificate(path.read_bytes())
-        regenerate = (
-            cert.not_valid_after_utc < now + timedelta(days=1)
-            or address not in cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
-        )
-    if regenerate:
-        key = ec.generate_private_key(ec.SECP256R1())
-        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, HOST)])
-        cert = (
-            x509.CertificateBuilder()
-            .subject_name(name)
-            .issuer_name(name)
-            .public_key(key.public_key())
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(now - timedelta(minutes=5))
-            .not_valid_after(now + timedelta(days=365))
-            .add_extension(x509.SubjectAlternativeName([address]), critical=False)
-            .sign(key, hashes.SHA256())
-        )
-        atomic(
-            path,
-            cert.public_bytes(serialization.Encoding.PEM)
-            + key.private_bytes(
-                serialization.Encoding.PEM,
-                serialization.PrivateFormat.PKCS8,
-                serialization.NoEncryption(),
-            ),
-        )
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.load_cert_chain(path)
-    return context, cert.fingerprint(hashes.SHA256()).hex()
 
 
 def csrf(token):
@@ -100,20 +65,20 @@ class Console:
 
     @web.middleware
     async def protect(self, request, handler):
-        if (
-            request.host != self.host
-            or not request.remote
-            or ipaddress.ip_address(request.remote) not in self.lan.network
-        ):
+        if not lan_client(request.remote, self.lan.network):
             raise web.HTTPForbidden()
+        if request.method in ("GET", "HEAD") and request.path in GUEST_PATHS:
+            return await handler(request)
         self.check_credential()
         token = request.cookies.get(auth.COOKIE)
-        private = request.path not in ("/", "/app.js", "/style.css", "/api/login")
+        private = request.path != "/api/login"
         if private and not self.sessions.valid(token):
             raise web.HTTPUnauthorized()
+        if request.host != self.host:
+            raise web.HTTPForbidden()
         if request.method == "POST":
             if (
-                request.headers.get("Origin") != f"https://{self.host}"
+                request.headers.get("Origin") != f"http://{self.host}"
                 or request.content_type != "application/json"
             ):
                 raise web.HTTPForbidden()
@@ -142,7 +107,12 @@ class Console:
         )
 
     async def static(self, request):
-        name = {"/": "index.html", "/style.css": "style.css", "/app.js": "app.js"}[request.path]
+        name = {
+            "/": "index.html",
+            "/oled": "oled.html",
+            "/style.css": "style.css",
+            "/app.js": "app.js",
+        }[request.path]
         return web.FileResponse(STATIC / name)
 
     async def login(self, request):
@@ -160,37 +130,35 @@ class Console:
             self.sessions.drop(request.cookies.get(auth.COOKIE))
             token = self.sessions.create()
         resp = web.json_response({"csrf": csrf(token)})
-        resp.set_cookie(auth.COOKIE, token, httponly=True, secure=True, samesite="Strict", path="/")
+        resp.set_cookie(auth.COOKIE, token, httponly=True, samesite="Strict", path="/")
         return resp
 
     async def logout(self, request):
         self.sessions.drop(request.cookies.get(auth.COOKIE))
         response = web.json_response({"ok": True})
-        response.set_cookie(
-            auth.COOKIE, "", path="/", secure=True, httponly=True, samesite="Strict", max_age=0
-        )
+        response.set_cookie(auth.COOKIE, "", path="/", httponly=True, samesite="Strict", max_age=0)
         return response
 
     def frame(self):
         agent = self.agent
         rendered = self.panel.render(
-            self.modem.read(),
-            phase=int(time.time() - self.modem.read().timestamp),
+            agent.radio,
+            phase=int(time.time() - agent.radio.timestamp),
             locating=agent.locating,
+            locate_phase=int(time.monotonic() - agent.locate_started),
             adoption=agent.status,
             progress=50 if agent.adopted else 0,
         )
         if not rendered:
-            return {"installed": False}
+            return {"installed": False, "locating": agent.locating}
         page, raw = rendered
         return {
             "installed": True,
+            "locating": agent.locating,
             "id": page,
             "width": 64,
             "height": 128,
             "data": base64.b64encode(raw).decode(),
-            "source": SHA,
-            "verified": False,
         }
 
     def snapshot(self):
@@ -208,7 +176,13 @@ class Console:
                 "interface": self.lan.name,
                 "uptime": a.uptime,
             },
-            "modem": {k: v for k, v in asdict(self.modem.read()).items() if k not in ("imei", "iccid")},
+            "modem": {
+                k: v
+                for k, v in asdict(a.radio).items()
+                if k not in ("imei", "iccid", "device", "usage_period")
+            },
+            "mock": isinstance(self.modem, MockModem),
+            "usage_known": bool(a.radio.usage_period),
             "scenes": SCENES,
             "playing": self.playing,
             "result": asdict(self.modem.last) if self.modem.last else None,
@@ -224,6 +198,13 @@ class Console:
 
     async def oled(self, request):
         return web.json_response(self.frame())
+
+    async def locate(self, request):
+        enabled = request[BODY].get("enabled")
+        if not isinstance(enabled, bool):
+            raise web.HTTPBadRequest()
+        self.agent.set_locating(enabled, "Web")
+        return web.json_response({"locating": enabled})
 
     async def diagnostic(self, request):
         info = self.snapshot()
@@ -264,6 +245,7 @@ class Console:
         try:
             for scene in PLAYLIST:
                 self.modem.command("scene", scene, secrets.token_hex(12))
+                self.journal.record("Mock", SCENES[scene])
                 await asyncio.sleep(3)
         finally:
             self.playing = False
@@ -275,6 +257,8 @@ class Console:
         self.playing = False
 
     async def mock(self, request):
+        if not isinstance(self.modem, MockModem):
+            raise web.HTTPForbidden()
         body = request[BODY]
         action, value, rid = body.get("action"), body.get("value", ""), body.get("id")
         if not all(isinstance(x, str) for x in (action, value, rid)) or not re.fullmatch(
@@ -288,26 +272,30 @@ class Console:
             return web.json_response(asdict(self.modem.last))
         if old := self.modem.result(rid):
             return web.json_response(asdict(old))
+        if action == "advance":
+            step = self.agent.public()["reports"]["next"]
+            if not step or str(step["amount"]) != value:
+                raise web.HTTPConflict()
+        if action == "locate":
+            self.agent.set_locating(not self.agent.locating, "Web")
+            return web.json_response({"ok": True})
         await self.stop_replay()
         if action == "play":
             self.playing = True
             self._replay = asyncio.create_task(self.play())
-        elif action == "locate":
-            self.agent.locating = not self.agent.locating
-            self.agent.wake.set()
-            self.journal.record("OLED", "Locate " + ("on" if self.agent.locating else "off"))
         elif action != "stop":
             try:
                 result = self.modem.command(action, value, rid)
             except ValueError:
                 raise web.HTTPBadRequest() from None
+            self.journal.record("Mock", SCENES[self.agent.radio.scene] + " · " + result.outcome)
             return web.json_response(asdict(result))
         return web.json_response({"ok": True})
 
     def app(self):
         app = web.Application(middlewares=[self.protect], client_max_size=4096)
         app.on_response_prepare.append(self.headers)
-        app.add_routes([web.get(p, self.static) for p in ("/", "/app.js", "/style.css")])
+        app.add_routes([web.get(p, self.static) for p in ("/", "/oled", "/app.js", "/style.css")])
         app.add_routes(
             [
                 web.post("/api/login", self.login),
@@ -315,6 +303,7 @@ class Console:
                 web.get("/api/status", self.status),
                 web.get("/api/events", self.events, allow_head=False),
                 web.get("/api/oled", self.oled),
+                web.post("/api/locate", self.locate),
                 web.get("/api/diagnostics", self.diagnostic),
                 web.post("/api/mock", self.mock),
             ]

@@ -55,6 +55,8 @@ class ModemTests(unittest.TestCase):
         _, normal = panel.render(m.read())
         _, inverse = panel.render(m.read(), locating=True)
         self.assertEqual(inverse, bytes(255 - b for b in normal))
+        self.assertEqual(panel.render(m.read(), phase=1, locating=True, locate_phase=0)[1], inverse)
+        self.assertEqual(panel.render(m.read(), phase=0, locating=True, locate_phase=1)[1], normal)
         self.assertEqual(panel.render(m.read(), adoption="pending", phase=16)[0], 27)
         self.assertEqual(panel.render(m.read(), adoption="adopting")[0], 10)
 

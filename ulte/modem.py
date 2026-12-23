@@ -1,10 +1,14 @@
 """One immutable radio snapshot for all consumers. No modem I/O in mock mode."""
 
+import secrets
 import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Protocol
+
+from .store import atomic
 
 SCENES = {
     "boot": "开机",
@@ -45,19 +49,42 @@ REGISTERED = ONLINE | {"registered", "connecting", "disconnected", "quota"}
 
 
 @dataclass(frozen=True)
+class PinCheck:
+    """Confirmed result of one explicit verification, without the submitted code."""
+
+    valid: bool
+    remaining: int
+
+
+@dataclass(frozen=True)
 class Snapshot:
+    """Backends publish on the event loop, advancing generation on rebind or SIM change.
+
+    rx/tx are billing totals. usage_period identifies the accounting epoch, independent
+    of bearer reconnects. Omit it if trustworthy usage totals are unavailable.
+    """
+
     timestamp: float
     generation: int
     scene: str
-    source: str = "mock"
-    device: str = "mock-modem-01"
-    sim: str = "ready"
+    source: str
+    device: str = field(repr=False)
+    sim: str = "unknown"
     imei: str | None = field(default=None, repr=False)
     iccid: str | None = field(default=None, repr=False)
+    usage_period: str | None = field(default=None, repr=False)
+    mcc: str | None = None
+    mnc: str | None = None
+    spn: str | None = None
+    rat: str | None = None
+    band: str | None = None
+    pdp_type: str | None = None
+    sim_incompatible: bool | None = None
+    pin_check: PinCheck | None = None
     retries: int | None = None
     registered: bool = False
     connected: bool = False
-    reachable: bool = False
+    reachable: bool | None = None
     operator: str | None = None
     bars: int | None = None
     rsrp: int | None = None
@@ -77,7 +104,15 @@ class Result:
 
 
 class ModemBackend(Protocol):
-    def configure(self, settings: dict) -> None: ...
+    """configure returns readback after application, or None if unconfirmed.
+
+    This repeatable call only receives the sanitized profile. One-shot commands
+    such as PIN verification are separate and must never run on config replay.
+    """
+
+    @property
+    def last(self) -> Result | None: ...
+    async def configure(self, settings: dict) -> Snapshot | None: ...
     def read(self) -> Snapshot: ...
     def subscribe(self, sink: Callable[[Snapshot], None]) -> Callable[[], None]: ...
     def command(self, action: str, value: str, request_id: str) -> Result: ...
@@ -85,12 +120,14 @@ class ModemBackend(Protocol):
 
 
 class MockModem:
-    def __init__(self, clock=time.time):
+    def __init__(self, clock=time.time, *, period_file: Path | None = None):
         self.clock = clock
         self._listeners = set()
         self._results = OrderedDict()
         self.last = None
         self.settings = {}
+        self._period_file = period_file
+        self._period = period_file.read_text() if period_file and period_file.exists() else "initial"
         self._state = self._make("standby", 1)
 
     def _make(self, scene, generation):
@@ -108,10 +145,20 @@ class MockModem:
             self.clock(),
             generation,
             scene,
+            source="mock",
+            device="mock-modem-01",
             sim=sim,
             # Fixed lab fixtures for the U-LTE Pro adoption wizard, independent of device MAC.
             imei="000000000000018" if sim != "unknown" else None,
             iccid="89001010000000000018" if sim not in ("unknown", "absent") else None,
+            usage_period=self._period,
+            mcc="001" if sim not in ("unknown", "absent") else None,
+            mnc="01" if sim not in ("unknown", "absent") else None,
+            spn="Mock LTE" if sim not in ("unknown", "absent") else None,
+            rat="LTE" if registered else None,
+            band="3" if registered else None,
+            pdp_type="IPV4",
+            sim_incompatible=False if sim not in ("unknown", "absent") else None,
             retries={"pin": 3, "puk": 10}.get(scene),
             registered=registered,
             connected=connected,
@@ -127,8 +174,9 @@ class MockModem:
             ip="192.0.2.10" if connected else None,
         )
 
-    def configure(self, settings):
+    async def configure(self, settings):
         self.settings = dict(settings)
+        return self.read()
 
     def read(self):
         state = self._state
@@ -158,7 +206,7 @@ class MockModem:
         if request_id in self._results:
             return self.result(request_id)
         old = self.read()
-        new = old
+        new = self._state
         outcome = "ok"
         if action == "scene" and value in SCENES:
             changed = (value in ONLINE) != old.connected or value in ("boot", "offline", "recovered")
@@ -170,13 +218,16 @@ class MockModem:
                 if remaining
                 else self._make("puk", old.generation)
             )
+            new = replace(new, pin_check=PinCheck(False, remaining))
             outcome = "rejected"
+        elif action == "unlock" and old.scene == "pin" and not value:
+            new = replace(self._make("searching", old.generation), pin_check=PinCheck(True, 3))
         elif action == "timeout":
             outcome = "timeout"
         elif action == "signal" and old.registered and value in ("0", "1", "2", "3", "4", "5"):
             n = int(value)
             new = replace(
-                old,
+                new,
                 timestamp=self.clock(),
                 bars=n,
                 rsrp=-120 + n * 7,
@@ -188,6 +239,20 @@ class MockModem:
             new = replace(
                 old, timestamp=self.clock(), rx=old.rx + 80 * 1024**2, tx=old.tx + 20 * 1024**2
             )
+        elif action == "advance" and old.connected and value.isdecimal() and len(value) <= 19:
+            target = int(value)
+            delta = target - old.rx - old.tx
+            hard = self.settings.get("hard", 0)
+            ceiling = hard if hard > 0 else self.settings.get("soft", 0)
+            if delta <= 0 or target > ceiling:
+                raise ValueError("Invalid usage target")
+            new = replace(old, timestamp=self.clock(), rx=old.rx + delta)
+        elif action == "reset_usage" and old.sim == "ready":
+            period = secrets.token_hex(12)
+            if self._period_file:
+                atomic(self._period_file, period.encode())
+            self._period = period
+            new = replace(self._make("standby", old.generation + 1), rx=0, tx=0)
         else:
             raise ValueError("Invalid command for this scene")
         self._state = new

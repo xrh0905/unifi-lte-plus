@@ -5,7 +5,7 @@
 | 上游 | 本项目使用及改动 |
 |---|---|
 | `uhg/inform.py` | TNBU 编解码，补充长度、加密标记和解压上限检查 |
-| `uhg/auth.py` | PBKDF2 密码验证、会话和登录限速，改用限时 HTTPS 会话、独立 CSRF 校验与精确的有线子网约束 |
+| `uhg/auth.py` | PBKDF2 密码验证、会话和登录限速，改用限时会话、独立 CSRF 校验和内网来源检查 |
 | `uhg/agent.py`、`uhg/config.py` | inform 状态机与键值解析，改用 asyncio、受限发现、分离配置接收和应用、持久化兼容版本 |
 | `uhg/sysinfo.py`、`uhg/payload.py` | Linux 状态读取与基础字段，按 ULTEPEU 和 mock 快照重新组装 LTE 上报 |
 | `tests/test_units.py` | 编解码、密码和限速用例，调整包名 |
@@ -16,7 +16,7 @@
 - [UniFi Device Adoption](https://help.ui.com/hc/en-us/articles/360012622613-UniFi-Device-Adoption) 与 [Required Ports Reference](https://help.ui.com/hc/en-us/articles/218506997-Required-Ports-Reference) 的发现和 inform 端口。
 - [非官方发现协议说明](https://jrjparks.github.io/unofficial-unifi-guide/protocols/discovery.html) 的设备公告与 TLV 结构。实现仅应答受支持的本地发现请求。
 - [公开 ULTEPEU API 样本](https://github.com/Kane610/aiounifi/issues/745) 仅用于核对型号、板卡修订与字段类型，未导入用户标识、秘密或原始报文。
-- 本地 7.0.110 参考包的 `ulte_mca_report.sh`、隧道配置脚本、`ultedisplayd` 和 OLED 驱动用于静态核对。包、参考二进制、字体、对照帧和运行配置均排除在 Git 与发布包之外。
+- 本地 7.0.110 参考包的 `ulte_mca_report.sh`、`uiwwand_event.sh`、`mca-custom-alert.sh`、`mcad`、隧道配置脚本、`ultedisplayd` 和 OLED 驱动用于静态核对。包、参考二进制、字体、对照帧和运行配置均排除在 Git 与发布包之外。
 
 ## 显示数据格式
 

@@ -10,6 +10,8 @@ import zlib
 import aiohttp
 
 from . import FIRMWARE, discovery, inform
+from .events import Reports
+from .modem import ModemBackend, Snapshot
 from .nethelper import Tunnel
 from .payload import Payload
 from .settings import parse_settings
@@ -17,6 +19,19 @@ from .store import save
 
 GRE_KEYS = ("lte.gre.tunnel.ip", "lte.gre.tunnel.netmask", "lte.gre.tunnel.peer")
 MAX_REPLY = 2 * 1024**2
+LOCATE_ON = ("set-locate", "locate", "locate-on")
+LOCATE_OFF = ("unset-locate", "unlocate", "locate-off")
+PROTOCOL_ERRORS = (
+    ConnectionError,
+    TimeoutError,
+    inform.InformError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    zlib.error,
+    OverflowError,
+    RecursionError,
+)
 
 
 def parse_kv(text: str) -> dict[str, str]:
@@ -40,7 +55,9 @@ def safe_version(value):
 
 
 class Agent:
-    def __init__(self, lan, modem, network, journal, directory, resolve=discovery.candidates):
+    def __init__(
+        self, lan, modem: ModemBackend, network, journal, directory, resolve=discovery.candidates
+    ):
         self.lan, self.modem, self.network, self.journal = lan, modem, network, journal
         self.resolve = resolve
         self.file = directory / "adoption.json"
@@ -49,6 +66,8 @@ class Agent:
         save(self.file, self.state)
         self.boot = time.monotonic()
         self.locating = False
+        self.locate_started = 0
+        self.last_locate = None
         self.status = "discovering"
         self.http = None
         self.address = None
@@ -64,6 +83,36 @@ class Agent:
         self._resolved = []
         self._expires = 0
         self._tunnel = None
+        self.radio = modem.read()
+        self.reports = Reports(self.state.setdefault("reports", {}), journal)
+        self.unsubscribe = modem.subscribe(self.changed)
+
+    def accept(self, new: Snapshot):
+        old = self.radio
+        if new.generation < old.generation or (
+            new.generation == old.generation
+            and (
+                new.timestamp < old.timestamp
+                or (new.source, new.device) != (old.source, old.device)
+                or (old.iccid and new.iccid and old.iccid != new.iccid)
+            )
+        ):
+            self.journal.record("LTE", "忽略过期或身份不匹配的模组快照")
+            return False
+        self.radio = new
+        return True
+
+    def changed(self, new: Snapshot):
+        old = self.radio
+        if old == new or not self.accept(new):
+            return
+        if (
+            self.adopted
+            and "settings" in self.state
+            and self.reports.observe(old, new, self.state["settings"])
+        ):
+            save(self.file, self.state)
+        self.wake.set()
 
     @property
     def firmware(self):
@@ -88,12 +137,14 @@ class Agent:
             "count": self.count,
             "error": self.last_error,
             "locating": self.locating,
+            "last_locate": self.last_locate,
             "interval": self.interval,
             "received": self.state.get("received"),
             "applied": self.state.get("applied"),
             "fields": self.state.get("fields", {}),
             "config_error": self.state.get("config_error"),
             "settings": self.state.get("settings"),
+            "reports": self.reports.public(self.radio, self.state.get("settings", {})),
         }
 
     def transition(self, status, error=""):
@@ -101,15 +152,43 @@ class Agent:
             self.journal.record("UniFi", status + (" · " + error if error else ""))
         self.status, self.last_error = status, error
 
+    def set_locating(self, active, origin, command=None):
+        self.last_locate = {"source": origin, "command": command, "time": int(time.time())}
+        if self.locating == active:
+            return
+        self.locating = active
+        self.locate_started = time.monotonic() if active else 0
+        self.journal.record(origin, "开始定位" if active else "停止定位")
+        self.wake.set()
+
+    async def apply_profile(self, settings):
+        before = self.radio
+        try:
+            async with asyncio.timeout(8):
+                readback = await self.modem.configure(settings)
+        except (OSError, ValueError):
+            return False
+        if not isinstance(readback, Snapshot) or (
+            before.source,
+            before.device,
+            before.iccid,
+            before.generation,
+        ) != (readback.source, readback.device, readback.iccid, readback.generation):
+            return False
+        return self.accept(readback)
+
     async def forget(self):
         self.state = {
             k: v for k, v in self.state.items() if k in ("mac", "firmware_version", "firmware_source")
         }
+        self.reports = Reports(self.state.setdefault("reports", {}), self.journal)
         save(self.file, self.state)
         self.locating = False
+        self.last_locate = None
         self._tunnel = None
-        self.modem.configure({})
         await self.network.apply(None)
+        if not await self.apply_profile({}):
+            self.journal.record("LTE", "模组清除配置未确认")
         self._expires = 0
         self.transition("pending")
         self.journal.record("UniFi", "Forget · 已清除纳管凭据和隧道配置")
@@ -134,6 +213,8 @@ class Agent:
         self._tunnel = t
         if result["state"] == "error":
             failure = result["error"]
+        if not failure and settings is not None and not await self.apply_profile(settings):
+            failure = "modem_not_confirmed"
         if failure:
             self.state["config_error"] = failure
             self.transition("config_error", failure)
@@ -142,7 +223,7 @@ class Agent:
             self.state["applied"] = self.state["desired_version"]
             if settings is not None:
                 self.state["settings"] = settings
-                self.modem.configure(settings)
+                self.reports.observe(None, self.radio, settings)
             self.transition("provisioning")
         save(self.file, self.state)
 
@@ -185,6 +266,8 @@ class Agent:
         kind = msg.get("_type")
         if kind == "noop":
             self.interval = max(2, min(300, int(msg.get("interval", 10))))
+            if self.locating:
+                self.interval = min(3, self.interval)
             if not self.adopted:
                 self.transition("pending")
             elif self.state.get("config_error"):
@@ -203,13 +286,9 @@ class Agent:
             self.journal.record("UniFi", "仅重新应用网络配置，宿主未重启")
         else:
             action = msg.get("cmd") if kind == "cmd" else kind
-            if self.adopted and action in ("locate", "unlocate", "locate-on", "locate-off"):
-                self.locating = action in ("locate", "locate-on") and msg.get("enabled", True) not in (
-                    False,
-                    "false",
-                    "0",
-                )
-                self.journal.record("UniFi", "Locate " + ("on" if self.locating else "off"))
+            if self.adopted and action in LOCATE_ON + LOCATE_OFF:
+                enabled = action in LOCATE_ON and msg.get("enabled", True) not in (False, "false", "0")
+                self.set_locating(enabled, "UniFi", action)
                 self.interval = 1
             elif action == "upgrade" and self.adopted:
                 version = msg.get("version")
@@ -237,46 +316,79 @@ class Agent:
             self._expires = time.monotonic() + 60
         return self._resolved
 
+    async def exchange(self, client, ip, notification=None):
+        url = f"http://{ip}:8080/inform"
+        key = self.state.get("authkey", inform.DEFAULT_AUTHKEY)
+        data = json.dumps(self.payload.build(self, url, notification)).encode()
+        pkt = inform.encode(data, self.mac, key, gcm=self.state.get("gcm", True))
+        try:
+            async with client.post(
+                url,
+                data=pkt,
+                allow_redirects=False,
+                headers={
+                    "Content-Type": "application/x-binary",
+                    "User-Agent": "AirControl Agent v1.0",
+                },
+            ) as resp:
+                if notification is None:
+                    self.http = resp.status
+                    self.last_inform = int(time.time())
+                    self.count += 1
+                if resp.status != 200:
+                    return resp.status, None
+                data = bytearray()
+                async for chunk in resp.content.iter_chunked(65536):
+                    if len(data) + len(chunk) > MAX_REPLY:
+                        raise ValueError("oversize")
+                    data.extend(chunk)
+        except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+            raise ConnectionError("controller unavailable") from exc
+        reply = inform.decode(bytes(data), key)
+        if self.adopted and self.state.get("gcm", True) and not reply.flags & inform.FLAG_GCM:
+            raise ValueError("unexpected cipher")
+        return 200, json.loads(reply.payload)
+
     async def inform_once(self, client):
         self.http = None
         for ip, method in await self.targets():
             self.address, self.method = ip, method
-            url = f"http://{ip}:8080/inform"
-            key = self.state.get("authkey", inform.DEFAULT_AUTHKEY)
-            data = json.dumps(self.payload.build(self, url)).encode()
-            pkt = inform.encode(data, self.mac, key, gcm=self.state.get("gcm", True))
             try:
-                async with client.post(
-                    url,
-                    data=pkt,
-                    allow_redirects=False,
-                    headers={
-                        "Content-Type": "application/x-binary",
-                        "User-Agent": "AirControl Agent v1.0",
-                    },
-                ) as resp:
-                    self.http = resp.status
-                    self.last_inform = int(time.time())
-                    self.count += 1
-                    if resp.status == 404 and not self.adopted:
-                        self.transition("pending", "HTTP 404 · 等待 Adopt")
-                        self.interval = 10
-                        return
-                    if resp.status != 200:
-                        continue
-                    data = bytearray()
-                    async for chunk in resp.content.iter_chunked(65536):
-                        if len(data) + len(chunk) > MAX_REPLY:
-                            raise ValueError("oversize")
-                        data.extend(chunk)
-            except (aiohttp.ClientError, TimeoutError, OSError):
+                status, reply = await self.exchange(client, ip)
+            except ConnectionError:
                 continue
-            reply = inform.decode(bytes(data), key)
-            if self.adopted and self.state.get("gcm", True) and not reply.flags & inform.FLAG_GCM:
-                raise ValueError("unexpected cipher")
-            await self.handle(json.loads(reply.payload), ip)
-            return
+            if status == 404 and not self.adopted:
+                self.transition("pending", "HTTP 404 · 等待 Adopt")
+                self.interval = 10
+                return
+            if status == 200:
+                await self.handle(reply, ip)
+                return
         raise ConnectionError("controller unavailable")
+
+    async def report_once(self, client):
+        reports = self.reports
+        if reports.expire():
+            save(self.file, self.state)
+        if (
+            not self.adopted
+            or self.status != "connected"
+            or not reports.queue
+            or time.monotonic() < reports.retry_at
+        ):
+            return
+        item = reports.queue[0]
+        try:
+            status, reply = await self.exchange(client, self.state["controller"], item["payload"])
+            if status != 200:
+                reports.failed(item, f"HTTP {status}")
+            elif isinstance(reply, dict) and reply.get("_type") == "noop":
+                reports.acknowledge(item)
+                save(self.file, self.state)
+            else:
+                reports.failed(item, "未确认事件")
+        except PROTOCOL_ERRORS as exc:
+            reports.failed(item, type(exc).__name__)
 
     async def maintenance(self):
         while True:
@@ -304,32 +416,36 @@ class Agent:
             auto_decompress=False,
             trust_env=False,
         ) as client:
+            next_inform = earliest_inform = next_report = 0
             while True:
-                self.wake.clear()
-                try:
+                # Coalesce bursts of modem signals without bypassing a retry backoff.
+                if self.wake.is_set():
+                    self.wake.clear()
+                    next_inform = min(next_inform, earliest_inform)
+                if time.monotonic() >= next_inform:
+                    try:
+                        async with self.lock:
+                            await self.inform_once(client)
+                        self.failures = 0
+                    except PROTOCOL_ERRORS as exc:
+                        self.failures = min(6, self.failures + 1)
+                        self.interval = min(60, 2**self.failures)
+                        self.transition(
+                            "unreachable"
+                            if isinstance(exc, (ConnectionError, TimeoutError))
+                            else "protocol_error",
+                            type(exc).__name__,
+                        )
+                    next_inform = time.monotonic() + self.interval
+                    earliest_inform = next_inform if self.failures else time.monotonic() + 1
+                if self.reports.queue and time.monotonic() >= next_report:
                     async with self.lock:
-                        await self.inform_once(client)
-                    self.failures = 0
-                except (
-                    ConnectionError,
-                    TimeoutError,
-                    inform.InformError,
-                    ValueError,
-                    TypeError,
-                    AttributeError,
-                    zlib.error,
-                    OverflowError,
-                    RecursionError,
-                ) as exc:
-                    self.failures = min(6, self.failures + 1)
-                    self.interval = min(60, 2**self.failures)
-                    self.transition(
-                        "unreachable"
-                        if isinstance(exc, (ConnectionError, TimeoutError))
-                        else "protocol_error",
-                        type(exc).__name__,
-                    )
+                        await self.report_once(client)
+                    next_report = time.monotonic() + 1
+                deadline = next_inform
+                if self.status == "connected" and self.reports.queue:
+                    deadline = min(deadline, max(next_report, self.reports.retry_at))
                 try:
-                    await asyncio.wait_for(self.wake.wait(), self.interval)
+                    await asyncio.wait_for(self.wake.wait(), deadline - time.monotonic())
                 except TimeoutError:
                     pass

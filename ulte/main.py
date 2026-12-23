@@ -13,12 +13,12 @@ from aiohttp import web
 
 from .agent import Agent
 from .discovery import Discovery
-from .modem import SCENES, MockModem
+from .modem import MockModem
 from .nethelper import read_lan
 from .network import Network
 from .oled import Panel, import_driver
 from .store import ROOT, Journal, save
-from .web import Console, reset_password, tls
+from .web import Console, reset_password
 
 
 async def watch_lan(lan, runtime, console):
@@ -34,7 +34,7 @@ async def watch_lan(lan, runtime, console):
             runtime,
             {
                 "pid": os.getpid(),
-                "url": "https://" + console.host,
+                "url": "http://" + console.host,
                 **{k: snapshot[k] for k in ("device", "controller", "tunnel", "discovery")},
             },
         )
@@ -43,7 +43,6 @@ async def watch_lan(lan, runtime, console):
 
 async def serve(lan, port, stop, journal, modem):
     runtime = ROOT / "run.json"
-    ssl, fp = tls(ROOT, lan.ip)
     panel = Panel(ROOT / "oled")
     async with Network(lan.name) as network:
         agent = Agent(lan, modem, network, journal, ROOT)
@@ -51,21 +50,18 @@ async def serve(lan, port, stop, journal, modem):
         console = Console(agent, discovery, panel, ROOT, port)
         runner = web.AppRunner(console.app(), access_log=None, shutdown_timeout=2)
 
-        def changed(s):
-            journal.record("Mock", SCENES[s.scene] + " · " + modem.last.outcome)
-            agent.wake.set()
-
-        remove = modem.subscribe(changed)
         await runner.setup()
         tasks = []
         try:
-            await web.TCPSite(runner, lan.ip, port, ssl_context=ssl).start()
+            await web.TCPSite(runner, lan.ip, port).start()
             await discovery.open()
-            print(f"https://{console.host} · TLS SHA-256 {fp}", flush=True)
-            journal.record("Web", "局域网 HTTPS 已启动")
+            print(f"http://{console.host}", flush=True)
+            journal.record("Web", "局域网 HTTP 已启动")
             journal.record("OLED", "素材就绪" if panel.ready else "请运行 import-oled")
             journal.record("GRE", "辅助进程就绪，等待配置")
-            journal.record("UniFi", f"启动 ULTEPEU · {agent.firmware} · {lan.name} · Mock")
+            journal.record(
+                "UniFi", f"启动 ULTEPEU · {agent.firmware} · {lan.name} · {agent.radio.source}"
+            )
             tasks = [
                 asyncio.create_task(coro)
                 for coro in (
@@ -81,7 +77,7 @@ async def serve(lan, port, stop, journal, modem):
             for task in done:
                 task.result()
         finally:
-            remove()
+            agent.unsubscribe()
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -100,7 +96,7 @@ async def run(args):
     journal = Journal()
     if not (ROOT / "admin.hash").exists():
         reset_password(ROOT)
-    modem = MockModem()
+    modem = MockModem(period_file=ROOT / "mock-period")
     lan = read_lan(args.interface)
     while not stop.is_set():
         if lan:

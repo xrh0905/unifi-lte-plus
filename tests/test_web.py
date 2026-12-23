@@ -6,17 +6,17 @@ import aiohttp
 
 from ulte import auth
 from ulte.store import atomic
+from ulte.web import lan_client
 
-from .lab import MAC, TEST_PASSWORD, Lab
+from .lab import LAN, MAC, TEST_PASSWORD, Lab
+from .test_control import MGMT
 
 
 class ConsoleTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.lab = await self.enterAsyncContext(Lab())
         self.client = await self.enterAsyncContext(
-            aiohttp.ClientSession(
-                connector=aiohttp.TCPConnector(ssl=False), cookie_jar=aiohttp.CookieJar(unsafe=True)
-            )
+            aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True))
         )
         self.url = self.lab.url
         self.headers = {"Origin": self.url}
@@ -28,19 +28,23 @@ class ConsoleTest(unittest.IsolatedAsyncioTestCase):
         r = await self.post("login", {"password": TEST_PASSWORD})
         self.assertEqual(r.status, 200)
         cookie = r.headers["Set-Cookie"]
-        for flag in ("HttpOnly", "Secure", "SameSite=Strict", "__Host-"):
+        for flag in ("HttpOnly", "SameSite=Strict", "ulte_session="):
             self.assertIn(flag, cookie)
+        self.assertNotIn("Secure", cookie)
         self.headers["X-CSRF"] = (await r.json())["csrf"]
 
     async def test_auth_and_csrf(self):
-        for endpoint in ("status", "events", "diagnostics", "oled"):
+        for endpoint in ("status", "events", "diagnostics"):
             async with self.client.get(self.url + "/api/" + endpoint) as r:
                 self.assertEqual(r.status, 401)
-        self.assertEqual((await self.client.get(self.url, headers={"Host": "abc.local"})).status, 403)
-        self.headers["Origin"] = "https://unrelated.invalid"
+        self.assertEqual((await self.client.get(self.url, headers={"Host": "abc.local"})).status, 200)
+        self.headers["Origin"] = "http://unrelated.invalid"
         self.assertEqual((await self.post("login", {"password": TEST_PASSWORD})).status, 403)
         self.headers["Origin"] = self.url
         await self.login()
+        self.assertEqual(
+            (await self.client.get(self.url + "/api/status", headers={"Host": "abc.local"})).status, 403
+        )
         body = {"action": "scene", "value": "pin", "id": "abc"}
         for invalid in ("", "bad"):
             async with self.client.post(
@@ -59,6 +63,71 @@ class ConsoleTest(unittest.IsolatedAsyncioTestCase):
         for _ in range(5):
             self.assertEqual((await self.post("login", {"password": "bad"})).status, 401)
         self.assertEqual((await self.post("login", {"password": TEST_PASSWORD})).status, 429)
+
+    async def test_guest_display_and_routed_private_network(self):
+        for address in ("192.168.50.25", "172.16.0.1", "10.8.7.6", LAN.ip):
+            self.assertTrue(lan_client(address, LAN.network))
+        for address in ("172.32.0.1", "203.0.113.50", "8.8.8.8", None):
+            self.assertFalse(lan_client(address, LAN.network))
+        for path in ("/", "/oled", "/app.js", "/style.css", "/api/oled"):
+            async with self.client.get(self.url + path) as r:
+                self.assertEqual(r.status, 200)
+                self.assertNotIn("Set-Cookie", r.headers)
+                self.assertEqual(r.headers["Cache-Control"], "no-store")
+                if path == "/api/oled":
+                    frame = await r.json()
+                    self.assertLessEqual(
+                        set(frame), {"id", "locating", "installed", "width", "height", "data"}
+                    )
+                    if frame["installed"]:
+                        self.assertEqual(len(base64.b64decode(frame["data"])), 1024)
+        self.assertEqual((await self.post("mock", {"id": "start", "action": "play"})).status, 401)
+        self.assertFalse(self.lab.console.playing)
+
+    async def test_locate_reflection_and_guest_access(self):
+        a = self.lab.agent
+        await a.handle(MGMT, LAN.gateway)
+        self.assertEqual((await self.post("locate", {"enabled": True})).status, 401)
+        await self.login()
+        self.assertEqual((await self.post("locate", {"enabled": "false"})).status, 400)
+        self.assertEqual((await self.post("locate", {"enabled": True})).status, 200)
+        self.assertTrue(a.locating)
+        self.assertEqual((await self.post("locate", {"enabled": True})).status, 200)
+        self.assertTrue(a.locating)
+        await a.handle({"_type": "unset-locate"}, LAN.gateway)
+        self.assertFalse(a.locating)
+        await self.post("logout", {})
+        await a.handle({"_type": "cmd", "cmd": "set-locate"}, LAN.gateway)
+        async with self.client.get(self.url + "/api/oled") as r:
+            self.assertTrue((await r.json())["locating"])
+        await a.handle({"_type": "cmd", "cmd": "unset-locate"}, LAN.gateway)
+        async with self.client.get(self.url + "/api/oled") as r:
+            self.assertFalse((await r.json())["locating"])
+
+    async def test_advancing_usage_requires_the_current_step(self):
+        await self.login()
+        a = self.lab.agent
+        body = {"action": "advance", "value": str(2 * 1024**3), "id": "step1"}
+        self.assertEqual((await self.post("mock", body)).status, 409)
+        await a.handle(MGMT, LAN.gateway)
+        await a.handle(
+            {
+                "_type": "setparam",
+                "cfgversion": "2",
+                "system_cfg": "lte.datalimit.soft=4294967296\nlte.datalimit.hard=8589934592\nlte.datalimit.threshold.1=50",
+            },
+            LAN.gateway,
+        )
+        self.assertEqual((await self.post("mock", {**body, "value": "8589934592"})).status, 409)
+        self.assertEqual((await self.post("mock", body)).status, 200)
+        self.assertEqual((await self.post("mock", body)).status, 200)
+        self.assertEqual((await self.post("mock", {**body, "id": "stale"})).status, 409)
+        self.assertEqual(len(a.reports.queue), 1)
+        async with self.client.get(self.url + "/api/diagnostics") as r:
+            data = await r.json()
+            self.assertEqual(data["controller"]["reports"]["pending"], 1)
+            for key in ("scope", "binding", "usage_period", "payload", "iccid", "imei", "device_path"):
+                self.assertNotIn(key, json.dumps(data))
 
     async def test_diagnostics(self):
         await self.login()

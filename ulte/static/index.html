@@ -1,84 +1,144 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light">
-<title>UniFi LTE Plus · 设备控制台</title>
-<link rel="stylesheet" href="/style.css">
-<script src="/app.js" defer></script>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>UniFi LTE Plus</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
 </head>
 <body>
-<header><div class="wrap bar">
-  <div class="brand"><svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true"><rect width="40" height="40" rx="11" fill="currentColor"/><path d="M10 28v-3m7 3V19m7 9V13m7 15V8" stroke="white" stroke-width="3.4" stroke-linecap="round"/></svg>UniFi LTE Plus</div>
-  <div class="tools" id="tools" hidden><span id="live" class="badge">同步中</span><button id="logout" class="plain">退出登录</button></div>
-</div></header>
-<main class="wrap">
-<section id="auth" hidden>
-  <form id="login" class="card">
-    <div class="kicker">LOCAL CONSOLE</div>
-    <h1>登录设备控制台</h1>
-    <p>使用本机终端生成的管理员密码。</p>
-    <input type="hidden" autocomplete="username" name="username" value="admin">
-    <label for="password">管理员密码</label>
-    <input id="password" required type="password" autocomplete="current-password" maxlength="256">
-    <button class="primary">登录</button>
-    <div id="error" role="alert"></div>
-    <small>忘记密码时，在项目目录运行</small>
-    <code>uv run unifi-lte-plus reset-password</code>
-  </form>
-</section>
-<section id="dashboard" hidden>
-  <div class="title"><div><div class="kicker">U-LTE PRO EU &nbsp;/&nbsp; ULTEPEU</div>
-  <h1>设备总览 <span class="mock">MOCK 模拟</span></h1>
-  <p id="identity"></p></div><a id="export" class="button" href="/api/diagnostics" download>导出脱敏诊断 <span>↓</span></a></div>
-  <div class="grid">
-    <article class="card device">
-      <div class="heading"><h2>设备显示屏</h2><button id="locate">定位</button></div>
-      <div class="stage">
-        <div class="hardware"><div class="glass"><canvas id="panel" width="64" height="128" aria-label="OLED 模拟屏"></canvas></div><div class="led"></div></div>
-      </div>
-      <div class="caption" id="screen"></div>
-      <dl id="firmware"></dl>
-    </article>
-    <article class="card radio">
-      <div class="heading"><h2>蜂窝模组</h2><span class="mock">模拟数据</span></div>
-      <div class="reading"><div id="bars" role="img" aria-label="信号强度"><i></i><i></i><i></i><i></i><i></i></div><div><strong id="scene"></strong><p id="operator"></p></div></div>
-      <div class="metrics" id="metrics"></div>
-      <dl id="modem"></dl>
-    </article>
-    <article class="card control">
-      <div class="heading"><h2>场景回放</h2><button id="play">连续回放</button></div>
-      <label for="scenario">当前场景</label>
-      <select id="scenario"></select>
-      <label for="signal">信号格数</label>
-      <div class="slider"><input type="range" id="signal" min="0" max="5" step="1"><output id="strength"></output></div>
-      <div id="commands"><button data-action="add_usage">用量 +100 MiB</button><button data-action="wrong_pin">模拟 PIN 错误</button><button data-action="timeout">模拟超时</button><button data-action="repeat">重复下发</button></div>
-      <p id="result" aria-live="polite"></p>
-    </article>
-    <article class="card adoption">
-      <div class="heading"><h2>UniFi 纳管</h2><span class="badge" id="adopt"></span></div>
-      <dl id="controller"></dl>
-      <p class="note" id="hint"></p>
-    </article>
-    <article class="card tunnel">
-      <div class="heading"><h2>GRE 隧道</h2><span class="badge" id="gre"></span></div>
-      <dl id="tunnel"></dl>
-      <p class="note" id="guard">只允许隧道端点之间的 ICMP 测试。模拟模式不提供公网出口。</p>
-    </article>
-    <article class="card configuration" id="config" hidden>
-      <div class="heading"><h2>控制器下发的 LTE 配置</h2><span class="mock">Mock · 未写入硬件</span></div>
-      <div class="settings">
-        <dl id="profile"></dl><dl id="limits"></dl><dl id="hardware"></dl>
-      </div>
-      <p id="limitNotice" class="note" hidden></p>
-    </article>
-    <article class="card journal">
-      <div class="heading"><h2>近期事件</h2><small>本次运行 · 已脱敏</small></div><ol id="events"></ol>
-    </article>
+<header>
+  <div class="wrap bar">
+    <div class="brand">
+      <svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true">
+        <rect width="40" height="40" rx="11" fill="currentColor"/>
+        <path d="M10 28v-3m7 3V19m7 9V13m7 15V8" stroke="white" stroke-width="3.4" stroke-linecap="round"/>
+      </svg>
+      UniFi LTE Plus
+    </div>
+    <div class="tools" id="tools" hidden>
+      <span id="live" class="badge">同步中</span>
+      <button id="logout" class="plain">退出</button>
+    </div>
   </div>
-  <footer>UniFi LTE Plus · 独立兼容性测试项目 <span id="runtime"></span></footer>
-</section>
+</header>
+<main class="wrap">
+  <section id="auth" hidden>
+    <article class="card preview">
+      <div class="heading"><h2>OLED</h2><a href="/oled" class="button">单独查看 ↗</a></div>
+      <div class="stage">
+        <div class="hardware">
+          <div class="glass"><canvas id="preview" width="64" height="128" aria-label="OLED"></canvas></div>
+          <div class="led"></div>
+        </div>
+      </div>
+      <div class="caption" id="previewCaption">读取中</div>
+    </article>
+    <form id="login" class="card">
+      <h1>管理登录</h1>
+      <input type="hidden" autocomplete="username" name="username" value="admin">
+      <label for="password">管理员密码</label>
+      <input id="password" required type="password" autocomplete="current-password" maxlength="256">
+      <button class="primary">登录</button>
+      <div id="error" role="alert"></div>
+      <small>HTTP 未加密，请在可信内网登录。</small>
+      <details>
+        <summary>忘记密码</summary>
+        <code>uv run unifi-lte-plus reset-password</code>
+      </details>
+    </form>
+  </section>
+
+  <section id="dashboard" hidden>
+    <div class="title">
+      <div>
+        <h1>U-LTE Pro EU <span class="mock" id="source"></span></h1>
+        <p id="identity"></p>
+      </div>
+      <a id="export" class="button" href="/api/diagnostics" download>导出诊断 <span>↓</span></a>
+    </div>
+    <div class="grid">
+      <article class="card device">
+        <div class="heading"><h2><a class="screenLink" href="/oled">OLED ↗</a></h2><button id="locate">定位</button></div>
+        <div class="stage">
+          <div class="hardware">
+            <div class="glass"><canvas id="panel" width="64" height="128" aria-label="OLED"></canvas></div>
+            <div class="led"></div>
+          </div>
+        </div>
+        <div class="caption" id="screen"></div>
+        <dl id="firmware"></dl>
+      </article>
+
+      <article class="card radio">
+        <div class="heading"><h2>蜂窝网络</h2><small id="session"></small></div>
+        <div class="reading">
+          <div id="bars" role="img" aria-label="信号强度"><i></i><i></i><i></i><i></i><i></i></div>
+          <div><strong id="scene"></strong><p id="operator"></p></div>
+        </div>
+        <div class="metrics" id="metrics"></div>
+        <dl id="modem"></dl>
+      </article>
+
+      <article class="card control" id="mockControl" hidden>
+        <div class="heading"><h2>场景控制</h2><button id="play">连续回放</button></div>
+        <label for="scenario">场景</label>
+        <select id="scenario"></select>
+        <label for="signal">信号</label>
+        <div class="slider">
+          <input type="range" id="signal" min="0" max="5" step="1">
+          <output id="strength" for="signal"></output>
+        </div>
+        <div id="commands">
+          <button data-action="add_usage">用量 +100 MiB</button>
+          <button data-action="unlock" hidden>PIN 解锁</button>
+          <button data-action="wrong_pin">PIN 错误</button>
+          <button data-action="timeout">触发超时</button>
+          <button data-action="repeat">重复下发</button>
+        </div>
+        <p id="result" aria-live="polite"></p>
+      </article>
+
+      <article class="card adoption">
+        <div class="heading"><h2>UniFi 纳管</h2><span class="badge" id="adopt"></span></div>
+        <dl id="controller"></dl>
+        <p class="note" id="hint"></p>
+      </article>
+      <article class="card tunnel">
+        <div class="heading"><h2>GRE 隧道</h2><span class="badge" id="gre"></span></div>
+        <dl id="tunnel"></dl>
+        <p class="note" id="guard"></p>
+      </article>
+
+      <article class="card configuration" id="config" hidden>
+        <h2>LTE 配置</h2>
+        <div class="settings">
+          <dl id="profile"></dl><dl id="limits"></dl><dl id="hardware"></dl>
+        </div>
+      </article>
+
+      <article class="card reports" id="reports" hidden>
+        <div class="heading"><h2>用量与上报</h2><span id="reportState" class="badge"></span></div>
+        <div class="usageLine"><strong id="usageText"></strong><small id="usagePercent"></small></div>
+        <progress id="usageProgress" max="100" aria-label="用量占比"></progress>
+        <p id="nextLimit"></p>
+        <p id="limitNotice" class="note" hidden></p>
+        <dl id="reportTotals"></dl>
+        <div class="reportActions" id="reportActions" hidden>
+          <button id="advance">模拟到下一档</button>
+          <button id="resetUsage" title="清零用量并恢复待命">重置账期</button>
+        </div>
+        <p class="note" id="delivery" aria-live="polite"></p>
+      </article>
+      <article class="card journal">
+        <div class="heading"><h2>近期事件</h2><small>本次运行</small></div>
+        <ol id="events"></ol>
+      </article>
+    </div>
+  </section>
 </main>
 <div id="toast" role="status" hidden></div>
-</body></html>
+</body>
+</html>

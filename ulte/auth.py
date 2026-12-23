@@ -11,7 +11,7 @@ import time
 
 ITERATIONS = 600_000
 SESSION_TTL_S = 12 * 3600
-COOKIE = "__Host-ulte_session"
+COOKIE = "ulte_session"
 
 
 def hash_password(pw: str, iterations: int = ITERATIONS) -> str:

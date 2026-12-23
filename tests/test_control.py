@@ -41,8 +41,8 @@ class Control(unittest.IsolatedAsyncioTestCase):
             CFG,
             {"_type": "noop", "interval": 8},
             {"_type": "upgrade", "version": "7.1.33.16139", "url": "https://invalid.invalid/image"},
-            {"_type": "locate"},
-            {"_type": "cmd", "cmd": "unlocate"},
+            {"_type": "set-locate"},
+            {"_type": "cmd", "cmd": "unset-locate"},
             {"_type": "setdefault"},
         ]
 
@@ -102,11 +102,44 @@ class Control(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(seen[-1]["version"], "7.1.33.16139")
             await a.inform_once(client)
             self.assertFalse(a.locating)
+            self.assertTrue(seen[-1]["locating"])
             await a.inform_once(client)
+            self.assertFalse(seen[-1]["locating"])
             self.assertFalse(a.adopted)
             self.assertIsNone(a.network.tunnel)
             self.assertNotIn(KEY, a.file.read_text())
             self.assertEqual(agent(self.path).firmware, "7.1.33.16139")
+
+    async def test_locate_commands_and_duplicates(self):
+        a = self.a
+        await a.handle({"_type": "set-locate"}, LAN.gateway)
+        self.assertFalse(a.locating)
+        await a.handle(MGMT, LAN.gateway)
+        await a.handle(CFG, LAN.gateway)
+        for on, off in (
+            ("set-locate", "unset-locate"),
+            ("locate", "unlocate"),
+            ("locate-on", "locate-off"),
+        ):
+            a.wake.clear()
+            await a.handle({"_type": "cmd", "cmd": on}, LAN.gateway)
+            self.assertTrue(a.wake.is_set())
+            self.assertEqual(a.public()["last_locate"]["command"], on)
+            started = a.locate_started
+            await a.handle({"_type": on}, LAN.gateway)
+            self.assertEqual(a.locate_started, started)
+            await a.handle({"_type": "noop", "interval": 60}, LAN.gateway)
+            self.assertEqual(a.interval, 3)
+            await a.handle({"_type": off}, LAN.gateway)
+            self.assertFalse(a.locating)
+            await a.handle({"_type": "noop", "interval": 60}, LAN.gateway)
+            self.assertEqual(a.interval, 60)
+        await a.handle({"_type": "set-port-locate"}, LAN.gateway)
+        self.assertFalse(a.locating)
+        await a.handle({"_type": "set-locate"}, LAN.gateway)
+        await a.forget()
+        self.assertFalse(a.locating)
+        self.assertIsNone(a.last_locate)
 
     async def test_invalid_config_and_recovery(self):
         a = self.a

@@ -75,59 +75,58 @@ def lte_fields(s):
         "lte_state": status,
         "lte_connected": "yes" if s.connected else "no",
         "lte_radio": radio,
-        "lte_pdptype": "IPV4",
+        "lte_pdptype": s.pdp_type,
         "lte_failover": False,
         "lte_enabled": "true",
         "sim_pin_lock": s.sim in ("pin", "puk"),
         "sim_pin_verified": s.sim == "ready",
-        "lte_rxbytes": str(s.rx),
-        "lte_txbytes": str(s.tx),
     }
+    if s.usage_period:
+        fields.update(lte_rxbytes=str(s.rx), lte_txbytes=str(s.tx))
     if s.imei:
         fields["lte_imei"] = s.imei
     if s.iccid:
         fields.update(
             lte_iccid=s.iccid,
-            lte_sim_mcc="001",
-            lte_sim_mnc="01",
-            lte_sim_spn="Mock LTE",
-            lte_sim_incompatible=False,
+            lte_sim_mcc=s.mcc,
+            lte_sim_mnc=s.mnc,
+            lte_sim_spn=s.spn,
+            lte_sim_incompatible=s.sim_incompatible,
             lte_is_sim_pin_required=s.sim in ("pin", "puk"),
             lte_is_sim_pin_verified=s.sim == "ready",
         )
     if s.retries is not None:
-        fields["sim_pin_tries_remaining"] = s.retries
+        fields["sim_pin_tries_remaining"] = s.retries if s.sim == "pin" else 0
         fields["lte_sim_pin_tries_left"] = s.retries if s.sim == "pin" else 0
     if s.registered:
         fields.update(
-            lte_mode="LTE",
-            lte_rat="LTE",
-            lte_radio_mode="LTE",
+            lte_mode=s.rat,
+            lte_rat=s.rat,
+            lte_radio_mode=s.rat,
             lte_networkoperator=s.operator,
-            lte_signal=str(s.bars),
-            lte_rsrp=str(s.rsrp),
-            lte_rsrq=str(s.rsrq),
-            lte_rssi=str(s.rssi),
-            lte_sinr=str(s.sinr),
-            lte_band="3",
+            lte_band=s.band,
         )
+        for name, value in (
+            ("signal", s.bars),
+            ("rsrp", s.rsrp),
+            ("rsrq", s.rsrq),
+            ("rssi", s.rssi),
+            ("sinr", s.sinr),
+        ):
+            if value is not None:
+                fields["lte_" + name] = str(value)
     if s.ip:
         fields["lte_ip"] = s.ip
-    return fields
+    return {k: v for k, v in fields.items() if v is not None}
 
 
 class Payload:
     def __init__(self):
         self.prev = None
 
-    def build(self, agent, url):
+    def build(self, agent, url, notification=None):
         lan, mac = agent.lan, agent.mac
-        stats = iface_counters(lan.name)
-        total, used = meminfo()
-        cpu, self.prev = cpu_percent_sample(self.prev)
-        loads = loadavg()
-        mask = str(lan.network.netmask)
-        return {
+        identity = {
             "model": MODEL,
             "model_display": "U-LTE Pro",
             "version": agent.firmware,
@@ -148,6 +147,21 @@ class Payload:
             "uptime": agent.uptime,
             "isolated": False,
             "locating": agent.locating,
+        }
+        if notification is not None:
+            return {
+                **identity,
+                "inform_as_notif": True,
+                "notif_reason": "event",
+                "notif_payload": notification,
+            }
+        stats = iface_counters(lan.name)
+        total, used = meminfo()
+        cpu, self.prev = cpu_percent_sample(self.prev)
+        loads = loadavg()
+        mask = str(lan.network.netmask)
+        return {
+            **identity,
             "if_table": [
                 {"name": "br0", "mac": mac, "ip": lan.ip, "netmask": mask, "up": True, **stats}
             ],
@@ -174,5 +188,5 @@ class Payload:
                 "mem": f"{100 * used / total if total else 0:.1f}",
                 "uptime": str(agent.uptime),
             },
-            **lte_fields(agent.modem.read()),
+            **lte_fields(agent.radio),
         }

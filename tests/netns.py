@@ -1,14 +1,56 @@
 """Run with unshare --user --map-root-user --net .venv/bin/python -m tests.netns"""
 
+import asyncio
+import http.client
 import json
 import os
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 from ulte import nethelper
 from ulte.nethelper import DEV, IP, NFT, TABLE, Endpoint, command
+
+from .lab import TEST_PASSWORD, Lab
+
+
+def request_from_peer(host):
+    def check(src, path, password=None):
+        c = http.client.HTTPConnection(host, timeout=2, source_address=(src, 0))
+        headers = {"X-Forwarded-For": "10.12.34.1"}
+        if password:
+            headers.update({"Origin": "http://" + host, "Content-Type": "application/json"})
+            c.request("POST", path, json.dumps({"password": password}), headers)
+        else:
+            c.request("GET", path, headers=headers)
+        r = c.getresponse()
+        r.read()
+        c.close()
+        return r.status
+
+    src = "192.168.50.25"
+    statuses = [check(src, p) for p in ("/", "/oled", "/api/oled", "/api/status")]
+    statuses.append(check(src, "/api/login", TEST_PASSWORD))
+    statuses.append(check("203.0.113.51", "/api/oled"))
+    print(json.dumps(statuses))
+
+
+async def check_routed_http(remote):
+    """Reach the console through the veth from subnets other than the server's /24."""
+    for src in ("192.168.50.25", "203.0.113.51"):
+        remote(IP, "address", "add", src + "/32", "dev", "lo")
+    async with Lab(lan=nethelper.read_lan("lab0")) as lab:
+        result = await asyncio.to_thread(
+            remote,
+            sys.executable,
+            "-c",
+            "import sys; from tests.netns import request_from_peer; request_from_peer(sys.argv[1])",
+            lab.console.host,
+        )
+        assert json.loads(result) == [200, 200, 200, 401, 200, 403], result
+        print("routed HTTP, guest OLED, protected status, login and source filtering OK")
 
 
 def check_channel(cfg, ping):
@@ -77,6 +119,7 @@ def main():
             run(IP, "addr", "add", ip + "/24", "dev", name)
             run(IP, "link", "set", name, "up")
         command(IP, "route", "add", "default", "via", "10.12.34.1")
+        asyncio.run(check_routed_http(remote))
         Path("/proc/sys/net/ipv4/ip_forward").write_text("1")
         remote(IP, "link", "add", "wan", "type", "gre", "local", "10.12.34.1", "remote", "10.12.34.2")
         remote(IP, "link", "set", "wan", "up")

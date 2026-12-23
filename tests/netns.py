@@ -1,0 +1,144 @@
+"""Run with unshare --user --map-root-user --net .venv/bin/python -m tests.netns"""
+
+import json
+import os
+import socket
+import subprocess
+import time
+from pathlib import Path
+
+from ulte import nethelper
+from ulte.nethelper import DEV, IP, NFT, TABLE, Endpoint, command
+
+
+def check_channel(cfg, ping):
+    """Exercise the production helper process, including cleanup on unexpected parent EOF."""
+    owner, child = socket.socketpair()
+    script = str(Path(nethelper.__file__).resolve())
+    with child:
+        proc = subprocess.Popen(
+            ["/usr/bin/python3", "-I", "-S", script, "lab0"], stdin=subprocess.DEVNULL, stdout=child
+        )
+    owner.settimeout(8)
+    try:
+        with owner, owner.makefile("rb") as reader:
+            assert json.loads(reader.readline())["state"] == "waiting"
+
+            def call(data):
+                owner.sendall(json.dumps(data).encode() + b"\n")
+                return json.loads(reader.readline())
+
+            assert (
+                call({"local": "10.12.34.2", "peer": "10.12.34.1", "prefix": 30})["error"]
+                == "route_conflict"
+            )
+            assert call(cfg)["state"] == "up"
+            ping(cfg["local"])
+            assert call(cfg)["tx"] >= 2
+            assert call(None)["state"] == "waiting"
+            assert call(cfg)["state"] == "up"
+    finally:
+        proc.wait(timeout=8)
+    assert proc.returncode == 0
+    assert TABLE not in command(NFT, "list", "tables") and DEV not in command(IP, "link")
+    print("helper IPC, route conflict rejection and cleanup on EOF OK")
+
+
+def main():
+    if (
+        os.getuid() != 0
+        or [x["ifname"] for x in json.loads(command(IP, "-j", "link")) if "UP" in x["flags"]]
+        or any(
+            x["ifname"] not in ("lo", "gre0", "gretap0", "erspan0", "tunl0", "ip6tnl0")
+            for x in json.loads(command(IP, "-j", "link"))
+        )
+    ):
+        raise SystemExit("Run in a fresh network namespace")
+    peer = subprocess.Popen(["unshare", "--net", "sleep", "120"])
+
+    def remote(*args, **kwargs):
+        return command("nsenter", "-t", str(peer.pid), "-n", *args, **kwargs)
+
+    def ping(ip):
+        return remote("ping", "-n", "-W", "1", "-c", "2", "-i", "0.2", ip)
+
+    device = Endpoint("lab0")
+    try:
+        for _ in range(100):
+            if os.readlink(f"/proc/{peer.pid}/ns/net") != os.readlink("/proc/self/ns/net"):
+                break
+            time.sleep(0.02)
+        else:
+            raise RuntimeError("gateway netns missing")
+        command(IP, "link", "add", "lab0", "type", "veth", "peer", "name", "gateway")
+        command(IP, "link", "set", "gateway", "netns", str(peer.pid))
+        for run, name, ip in ((command, "lab0", "10.12.34.2"), (remote, "gateway", "10.12.34.1")):
+            run(IP, "link", "set", "lo", "up")
+            run(IP, "addr", "add", ip + "/24", "dev", name)
+            run(IP, "link", "set", name, "up")
+        command(IP, "route", "add", "default", "via", "10.12.34.1")
+        Path("/proc/sys/net/ipv4/ip_forward").write_text("1")
+        remote(IP, "link", "add", "wan", "type", "gre", "local", "10.12.34.1", "remote", "10.12.34.2")
+        remote(IP, "link", "set", "wan", "up")
+        remote(
+            NFT,
+            "-f",
+            "-",
+            data="""table ip observe {
+chain in { type filter hook input priority 0; ip protocol gre counter; }
+chain out { type filter hook output priority 0; ip protocol gre counter; }
+}""",
+        )
+        for i, (a, b, mask) in enumerate(
+            (("100.96.0.0", "100.96.0.1", 31), ("100.96.0.6", "100.96.0.5", 30))
+        ):
+            cfg = {"local": a, "peer": b, "prefix": mask}
+            remote(IP, "address", "flush", "dev", "wan")
+            remote(IP, "address", "add", b + "/" + str(mask), "dev", "wan")
+            start = device.configure(cfg)
+            assert start["state"] == "up" and start["mtu"] == 1476
+            assert ", 0% packet loss" in ping(a)
+            after = device.configure(cfg)
+            print(f"round {i + 1}: {a}/{mask}, RX {after['rx']} TX {after['tx']}")
+            assert after["rx"] >= 2 and after["tx"] >= 2
+            if i == 1:
+                assert "100.96.0.0" not in command(IP, "addr", "show", "dev", DEV)
+        seen = json.loads(remote(NFT, "-j", "list", "table", "ip", "observe"))["nftables"]
+        counters = [
+            e["counter"]["packets"]
+            for r in seen
+            if "rule" in r
+            for e in r["rule"]["expr"]
+            if "counter" in e
+        ]
+        print("outer protocol 47 counters", counters)
+        assert len(counters) == 2 and min(counters) >= 4
+        remote(IP, "route", "add", "203.0.113.50/32", "dev", "wan")
+        try:
+            remote("ping", "-n", "-c", "1", "-W", "1", "203.0.113.50")
+        except subprocess.CalledProcessError as exc:
+            assert exc.returncode == 1
+        else:
+            raise AssertionError("unexpected reply")
+        rules = command(NFT, "list", "chain", "inet", TABLE, "early")
+        assert any("counter packets 1 " in line and "drop" in line for line in rules.splitlines()), (
+            rules
+        )
+        print("forward enabled, off-endpoint packet dropped before routing")
+        device.clear()
+        assert TABLE not in command(NFT, "list", "tables") and DEV not in command(IP, "link")
+        device = Endpoint("lab0")
+        device.configure(cfg)
+        ping(a)
+        device.configure(None)
+        assert TABLE not in command(NFT, "list", "tables") and DEV not in command(IP, "link")
+        print("rebuild, restart and Forget clean")
+        check_channel(cfg, ping)
+    finally:
+        device.clear()
+        peer.terminate()
+        peer.wait()
+
+
+if __name__ == "__main__":
+    main()

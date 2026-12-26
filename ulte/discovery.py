@@ -70,14 +70,14 @@ def candidates(lan):
     return list(found.items())
 
 
-def packet(version, command, lan, mac, default, sequence, uptime, firmware=FIRMWARE):
+def packet(version, command, lan, mac, default, sequence, uptime, firmware=FIRMWARE, hostname=HOST):
     raw = mac_bytes(mac)
     fields = [
         (1, raw),
         (2, raw + socket.inet_aton(lan.ip)),
         (3, ("IL.qca956x.v" + firmware).encode()),
         (10, struct.pack(">I", uptime)),
-        (11, HOST.encode()),
+        (11, hostname.encode()),
         (12, MODEL.encode()),
     ]
     if version == 2:
@@ -136,6 +136,7 @@ class Discovery(asyncio.DatagramProtocol):
                 self.seq,
                 self.agent.uptime,
                 self.agent.firmware,
+                self.agent.hostname,
             ),
             addr,
         )

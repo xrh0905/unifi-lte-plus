@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from ulte import nethelper
@@ -72,6 +73,10 @@ def check_channel(cfg, ping):
 
             assert (
                 call({"local": "10.12.34.2", "peer": "10.12.34.1", "prefix": 30})["error"]
+                == "invalid_outer_peer"
+            )
+            assert (
+                call({"local": "10.12.34.6", "peer": "10.12.34.5", "prefix": 30})["error"]
                 == "route_conflict"
             )
             assert call(cfg)["state"] == "up"
@@ -86,14 +91,12 @@ def check_channel(cfg, ping):
     print("helper IPC, route conflict rejection and cleanup on EOF OK")
 
 
-def main():
-    if (
-        os.getuid() != 0
-        or [x["ifname"] for x in json.loads(command(IP, "-j", "link")) if "UP" in x["flags"]]
-        or any(
-            x["ifname"] not in ("lo", "gre0", "gretap0", "erspan0", "tunl0", "ip6tnl0")
-            for x in json.loads(command(IP, "-j", "link"))
-        )
+@contextmanager
+def isolated_pair():
+    """Two ephemeral namespaces, with no uplinks or real gateway."""
+    if [x["ifname"] for x in json.loads(command(IP, "-j", "link")) if "UP" in x["flags"]] or any(
+        x["ifname"] not in ("lo", "gre0", "gretap0", "erspan0", "tunl0", "ip6tnl0")
+        for x in json.loads(command(IP, "-j", "link"))
     ):
         raise SystemExit("Run in a fresh network namespace")
     peer = subprocess.Popen(["unshare", "--net", "sleep", "120"])
@@ -101,10 +104,6 @@ def main():
     def remote(*args, **kwargs):
         return command("nsenter", "-t", str(peer.pid), "-n", *args, **kwargs)
 
-    def ping(ip):
-        return remote("ping", "-n", "-W", "1", "-c", "2", "-i", "0.2", ip)
-
-    device = Endpoint("lab0")
     try:
         for _ in range(100):
             if os.readlink(f"/proc/{peer.pid}/ns/net") != os.readlink("/proc/self/ns/net"):
@@ -119,6 +118,18 @@ def main():
             run(IP, "addr", "add", ip + "/24", "dev", name)
             run(IP, "link", "set", name, "up")
         command(IP, "route", "add", "default", "via", "10.12.34.1")
+        yield remote
+    finally:
+        peer.terminate()
+        peer.wait()
+
+
+def check_gre(remote):
+    def ping(ip):
+        return remote("ping", "-n", "-W", "1", "-c", "2", "-i", "0.2", ip)
+
+    device = Endpoint("lab0")
+    try:
         asyncio.run(check_routed_http(remote))
         Path("/proc/sys/net/ipv4/ip_forward").write_text("1")
         remote(IP, "link", "add", "wan", "type", "gre", "local", "10.12.34.1", "remote", "10.12.34.2")
@@ -179,8 +190,11 @@ chain out { type filter hook output priority 0; ip protocol gre counter; }
         check_channel(cfg, ping)
     finally:
         device.clear()
-        peer.terminate()
-        peer.wait()
+
+
+def main():
+    with isolated_pair() as remote:
+        check_gre(remote)
 
 
 if __name__ == "__main__":

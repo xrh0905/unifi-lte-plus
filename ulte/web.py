@@ -13,8 +13,10 @@ from pathlib import Path
 
 from aiohttp import web
 
-from . import FIRMWARE, HOST, MODEL, VERSION, auth
+from . import FIRMWARE, MODEL, VERSION, auth
+from .cellular.backend import Sim7600
 from .modem import PLAYLIST, SCENES, MockModem
+from .payload import preview_fields
 from .store import atomic
 
 STATIC = Path(__file__).parent / "static"
@@ -44,7 +46,7 @@ def csrf(token):
 
 
 class Console:
-    def __init__(self, agent, discovery, panel, directory, port):
+    def __init__(self, agent, discovery, panel, directory, port, *, loopback=False):
         self.agent, self.discovery, self.panel = agent, discovery, panel
         self.lan = agent.lan
         self.journal = agent.journal
@@ -52,10 +54,22 @@ class Console:
         self.admin = directory / "admin.hash"
         self.sessions = auth.Sessions()
         self.saved = self.admin.read_text()
-        self.host = f"{self.lan.ip}:{port}"
+        self.loopback = loopback
+        self.bind = "127.0.0.1" if loopback else self.lan.ip
+        self.host = f"{self.bind}:{port}"
         self.playing = False
         self._login_lock = asyncio.Lock()
         self._replay = None
+        # Keep UI code and its API together for the lifetime of this instance.
+        self.assets = {
+            url: ((STATIC / name).read_bytes(), kind)
+            for url, name, kind in (
+                ("/", "index.html", "text/html"),
+                ("/oled", "oled.html", "text/html"),
+                ("/app.js", "app.js", "application/javascript"),
+                ("/style.css", "style.css", "text/css"),
+            )
+        }
 
     def check_credential(self):
         saved = self.admin.read_text()
@@ -63,9 +77,16 @@ class Console:
             self.sessions.clear()
             self.saved = saved
 
+    @property
+    def local(self):
+        return self.loopback or (self.agent.standalone and self.lan.network.is_loopback)
+
     @web.middleware
     async def protect(self, request, handler):
-        if not lan_client(request.remote, self.lan.network):
+        if self.local:
+            if not request.remote or not ipaddress.ip_address(request.remote).is_loopback:
+                raise web.HTTPForbidden()
+        elif not lan_client(request.remote, self.lan.network):
             raise web.HTTPForbidden()
         if request.method in ("GET", "HEAD") and request.path in GUEST_PATHS:
             return await handler(request)
@@ -74,11 +95,13 @@ class Console:
         private = request.path != "/api/login"
         if private and not self.sessions.valid(token):
             raise web.HTTPUnauthorized()
-        if request.host != self.host:
+        if request.host != self.host and not (
+            self.local and request.host == self.host.replace("127.0.0.1", "localhost")
+        ):
             raise web.HTTPForbidden()
         if request.method == "POST":
             if (
-                request.headers.get("Origin") != f"http://{self.host}"
+                request.headers.get("Origin") != f"http://{request.host}"
                 or request.content_type != "application/json"
             ):
                 raise web.HTTPForbidden()
@@ -107,13 +130,8 @@ class Console:
         )
 
     async def static(self, request):
-        name = {
-            "/": "index.html",
-            "/oled": "oled.html",
-            "/style.css": "style.css",
-            "/app.js": "app.js",
-        }[request.path]
-        return web.FileResponse(STATIC / name)
+        content, kind = self.assets[request.path]
+        return web.Response(body=content, content_type=kind, charset="utf-8")
 
     async def login(self, request):
         ip = request.remote
@@ -141,13 +159,16 @@ class Console:
 
     def frame(self):
         agent = self.agent
+        now = time.monotonic()
         rendered = self.panel.render(
             agent.radio,
-            phase=int(time.time() - agent.radio.timestamp),
+            now=now,
             locating=agent.locating,
-            locate_phase=int(time.monotonic() - agent.locate_started),
-            adoption=agent.status,
-            progress=50 if agent.adopted else 0,
+            locate_phase=now - agent.locate_started,
+            configured=agent.lte_configured,
+            first_config_age=now - agent.first_config if agent.first_config is not None else None,
+            lan_ip=agent.lan.ip,
+            mac=agent.mac,
         )
         if not rendered:
             return {"installed": False, "locating": agent.locating}
@@ -163,6 +184,11 @@ class Console:
 
     def snapshot(self):
         a = self.agent
+        seconds = a.uptime
+        controls = self.modem.controls() if isinstance(self.modem, Sim7600) else None
+        if controls and not self.local:
+            # A separate, local listener shares the modem, never the session or control nonce.
+            controls.update(enabled=False, id=None, actions=[])
         return {
             "device": {
                 "version": VERSION,
@@ -170,17 +196,18 @@ class Console:
                 "base": FIRMWARE,
                 "firmware_source": a.state.get("firmware_source", "builtin"),
                 "model": MODEL,
-                "hostname": HOST,
+                "hostname": a.hostname,
                 "mac": a.mac,
                 "ip": self.lan.ip,
                 "interface": self.lan.name,
-                "uptime": a.uptime,
+                "uptime": seconds,
+                "service_uptime": a.service_uptime,
             },
-            "modem": {
-                k: v
-                for k, v in asdict(a.radio).items()
-                if k not in ("imei", "iccid", "device", "usage_period")
-            },
+            "statistics": a.host_stats.sample(seconds),
+            "modem": a.radio.public(),
+            "lte_report": preview_fields(a.radio),
+            "standalone": a.standalone,
+            "control": controls,
             "mock": isinstance(self.modem, MockModem),
             "usage_known": bool(a.radio.usage_period),
             "scenes": SCENES,
@@ -206,17 +233,29 @@ class Console:
         self.agent.set_locating(enabled, "Web")
         return web.json_response({"locating": enabled})
 
+    async def set_inform(self, request):
+        if self.agent.standalone:
+            raise web.HTTPForbidden()
+        body = request[BODY]
+        if set(body) != {"url"}:
+            raise web.HTTPBadRequest()
+        try:
+            url = await self.agent.set_inform(body["url"])
+        except ValueError:
+            raise web.HTTPBadRequest() from None
+        return web.json_response({"url": url})
+
     async def diagnostic(self, request):
         info = self.snapshot()
-        report = {k: info[k] for k in ("events", "discovery", "result")}
+        report = {k: info[k] for k in ("events", "discovery", "result", "statistics")}
         for key, skip in (
             ("device", ("mac", "ip", "interface")),
-            ("controller", ("controller", "settings")),
+            ("controller", ("controller", "inform_url", "settings", "pending_settings")),
             ("tunnel", ("local", "peer", "outer_local", "outer_peer")),
             ("oled", ("data",)),
-            ("modem", ("ip", "device")),
         ):
             report[key] = {k: v for k, v in info[key].items() if k not in skip}
+        report["modem"] = self.agent.radio.public(diagnostic=True)
         report["events"] = list(self.journal.entries)
         report["exported_at"] = int(time.time())
         return web.json_response(
@@ -234,9 +273,13 @@ class Console:
                 self.check_credential()
                 if not self.sessions.valid(token):
                     break
-                data = json.dumps(self.snapshot(), ensure_ascii=False, separators=(",", ":"))
+                snapshot = self.snapshot()
+                data = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
                 await asyncio.wait_for(response.write(f"data: {data}\n\n".encode()), 5)
-                await asyncio.sleep(1)
+                page = snapshot["oled"].get("id", 0)
+                await asyncio.sleep(
+                    0.25 if 11 <= page <= 18 or 23 <= page <= 26 or 37 <= page <= 44 else 1
+                )
         except (ConnectionError, TimeoutError):
             pass
         return response
@@ -292,6 +335,25 @@ class Console:
             return web.json_response(asdict(result))
         return web.json_response({"ok": True})
 
+    async def cellular(self, request):
+        if not (self.local and isinstance(self.modem, Sim7600) and self.modem.control):
+            raise web.HTTPForbidden()
+        body = request[BODY]
+        action, rid = body.get("action"), body.get("id")
+        if (
+            set(body) - {"action", "id", "value"}
+            or action not in ("connect", "disconnect", "unlock")
+            or not isinstance(rid, str)
+            or not re.fullmatch("[0-9a-f]{32}", rid)
+        ):
+            raise web.HTTPBadRequest()
+        try:
+            result = await self.modem.command(action, body.get("value", {}), rid)
+        except ValueError:
+            raise web.HTTPConflict() from None
+        self.journal.record("SIM7600", result.action + " · " + result.outcome)
+        return web.json_response(asdict(result))
+
     def app(self):
         app = web.Application(middlewares=[self.protect], client_max_size=4096)
         app.on_response_prepare.append(self.headers)
@@ -304,8 +366,10 @@ class Console:
                 web.get("/api/events", self.events, allow_head=False),
                 web.get("/api/oled", self.oled),
                 web.post("/api/locate", self.locate),
+                web.post("/api/set-inform", self.set_inform),
                 web.get("/api/diagnostics", self.diagnostic),
                 web.post("/api/mock", self.mock),
+                web.post("/api/modem", self.cellular),
             ]
         )
         return app

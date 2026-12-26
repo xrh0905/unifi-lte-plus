@@ -77,7 +77,7 @@ class Control(unittest.IsolatedAsyncioTestCase):
             ):
                 await a.inform_once(client)
                 self.assertEqual(a.status, state)
-            self.assertEqual(a.interval, 8)
+            self.assertEqual(a.interval, 10)
             self.assertEqual(seen[0]["model"], "ULTEPEU")
             self.assertEqual(seen[0]["netmask"], "255.255.255.255")
             self.assertEqual(seen[0]["if_table"][0]["netmask"], str(LAN.network.netmask))
@@ -180,6 +180,8 @@ class Control(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(d.transport.close)
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.addCleanup(sock.close)
+        # Mirrored WSL routes 127.0.0.1 via loopback0 unless both ends select lo.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, LAN.name.encode() + b"\0")
         sock.setblocking(False)
         loop = asyncio.get_running_loop()
         for q, r in ((b"\x01\0\0\0", b"\x01\0"), (b"\x02\x08\0\0", b"\x02\x09")):

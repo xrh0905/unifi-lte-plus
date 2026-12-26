@@ -50,7 +50,7 @@ class EventTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(display(1024 * 1000), "0.9 MB")
         self.assertEqual(display(1024**4), "1.0 TB")
         steps = limits({"soft": 101, "hard": 101, "thresholds": [75, 0, 100, -1, 50, 50, 999]})
-        self.assertEqual([step.amount for step in steps], [51, 76, 101])
+        self.assertEqual([step.amount for step in steps], [50, 75, 101])
         self.assertEqual(steps[-1].event, "EVT_LTE_HardLimitCutoff")
         self.assertEqual(limits({"enabled": False, "soft": 1, "hard": 3}), [])
         self.assertEqual(limits({"hard": -1, "soft": -1}), [])
@@ -90,7 +90,7 @@ class EventTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(a.radio.connected)
         advance(6 * GIB, "cut")
         self.assertEqual(
-            a.reports.queue[-2]["payload"],
+            a.reports.queue[-1]["payload"],
             {
                 "event_string": "EVT_LTE_HardLimitCutoff",
                 "softlimit": "4.0 GB",
@@ -99,7 +99,7 @@ class EventTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(a.radio.connected)
         self.assertEqual(lte_fields(a.radio)["lte_state"], "data_limit")
-        self.assertEqual(a.reports.queue[-1]["payload"]["event"], "EVENT_DATA_LIMIT_REACHED")
+        self.assertEqual(a.reports.queue[-2]["payload"]["event"], "EVENT_DATA_LIMIT_REACHED")
         self.assertIsNone(a.public()["reports"]["next"])
         a.modem.command("reset_usage", "", "next-month")
         self.assertTrue(a.radio.connected)
@@ -155,8 +155,12 @@ class EventTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(event["inform_as_notif"])
                 self.assertEqual(event["notif_reason"], "event")
                 self.assertEqual(event["notif_payload"]["used"], "2.0 GB")
-                self.assertNotIn("lte_iccid", event)
-                self.assertNotIn("lte_imei", event)
+                self.assertEqual(event["lte_state"], "ready")
+                self.assertNotIn("sys_stats", event)
+                self.assertNotIn("system-stats", event)
+                self.assertNotIn("if_table", event)
+                self.assertEqual(event["lte_iccid"], a.radio.iccid)
+                self.assertEqual(event["lte_imei"], a.radio.imei)
                 self.assertNotIn("do-not-store", str(event))
             a = agent(self.root)
             await a.configure()
@@ -210,7 +214,7 @@ class EventTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(alerts), 2)
         self.assertGreaterEqual(alerts[1] - alerts[0], 1.95)
         self.assertLessEqual(len(heartbeats), 3)
-        self.assertEqual(heartbeats[-1]["lte_signal"], "1")
+        self.assertEqual(heartbeats[-1]["lte_signal"], "Very weak signal strength (1)")
         self.assertEqual(a.public()["reports"]["acknowledged"], 1)
         self.assertEqual(a.interval, 41)
 
@@ -221,7 +225,8 @@ class EventTest(unittest.IsolatedAsyncioTestCase):
             LAN.gateway,
         )
         a.modem.command("advance", str(2 * GIB), "warning")
-        self.assertEqual(a.reports.queue[0]["payload"]["event_string"], "EVT_LTE_Threshold")
+        self.assertEqual(a.reports.queue[0]["payload"]["event_string"], "EVT_LTE_HardLimitUsed")
+        self.assertEqual(a.reports.queue[0]["payload"]["hard_data_left"], "0 B")
         self.assertTrue(a.radio.connected)
         self.assertIsNone(a.public()["reports"]["next"])
 
@@ -273,14 +278,14 @@ class EventTest(unittest.IsolatedAsyncioTestCase):
             "lte_rsrp",
             "lte_band",
             "lte_rat",
-            "lte_pdptype",
             "lte_sim_incompatible",
         ):
             self.assertNotIn(key, lte_fields(new))
         a.changed(replace(new, rx=6 * GIB))
         self.assertFalse(a.reports.queue)
         a.changed(replace(new, scene="quota", connected=False, rx=6 * GIB))
-        self.assertEqual(a.reports.queue[0]["payload"]["event_string"], "EVT_LTE_HardLimitCutoff")
+        self.assertEqual(a.reports.queue[0]["payload"]["event"], "EVENT_DATA_LIMIT_REACHED")
+        self.assertEqual(a.reports.queue[1]["payload"]["event_string"], "EVT_LTE_HardLimitCutoff")
         self.assertNotIn("private-", a.file.read_text() + str(a.public()) + str(a.journal.entries))
         self.assertNotIn("private-", repr(new))
 

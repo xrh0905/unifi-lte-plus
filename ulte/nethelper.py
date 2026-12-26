@@ -119,14 +119,35 @@ add rule inet {TABLE} egress ip saddr {t.local} counter drop
 
 
 class Endpoint:
-    def __init__(self, name):
+    def __init__(self, name, remote=None, *, transfer=None):
         self.name = name
+        self.remote = str(IPv4Address(remote)) if remote else None
+        self.transfer = transfer
         self.current = None
         self.guarded = False
         self.ifindex = None
 
+    def outer(self, lan):
+        if not self.remote:
+            return lan.gateway
+        remote = IPv4Address(self.remote)
+        if (
+            remote == IPv4Address(lan.ip)
+            or remote.is_loopback
+            or remote.is_multicast
+            or remote.is_reserved
+            or remote.is_link_local
+            or int(remote) < 2**24
+            or remote in (lan.network.broadcast_address, lan.network.network_address)
+        ):
+            raise ValueError("invalid_outer_peer")
+        [route] = ip_json("-4", "route", "get", self.remote, "from", lan.ip)
+        if route.get("dev") != lan.name or route.get("type", "unicast") != "unicast":
+            raise ValueError("wrong_outer_route")
+        return self.remote
+
     def check_routes(self, lan, t):
-        if not lan.gateway or IPv4Address(lan.gateway) not in lan.network:
+        if not self.remote and (not lan.gateway or IPv4Address(lan.gateway) not in lan.network):
             raise ValueError("missing_gateway")
         if lan.mtu < 600:
             raise ValueError("invalid_mtu")
@@ -160,13 +181,17 @@ class Endpoint:
             return {"state": "waiting"}
         t = Tunnel.create(cfg["local"], str(cfg["prefix"]), cfg["peer"])
         lan = read_lan(self.name)
+        outer = self.outer(lan)
+        if outer in (t.local, t.peer):
+            raise ValueError("invalid_outer_peer")
         if self.current != (lan, t) or self.index() != self.ifindex:
             self.clear()
             self.check_routes(lan, t)
             if self.index() is not None:
                 raise ValueError("interface_conflict")
-            command(NFT, "-f", "-", data=guard(t))
-            self.guarded = True
+            if not self.transfer:
+                command(NFT, "-f", "-", data=guard(t))
+                self.guarded = True
             try:
                 command(
                     IP,
@@ -179,7 +204,7 @@ class Endpoint:
                     "local",
                     lan.ip,
                     "remote",
-                    lan.gateway,
+                    outer,
                     "dev",
                     lan.name,
                     "ttl",
@@ -188,6 +213,20 @@ class Endpoint:
                 self.ifindex = self.index()
                 # IPv6 is not part of the lab endpoint. Disable address generation on this link alone.
                 command(IP, "link", "set", "dev", DEV, "addrgenmode", "none")
+                if self.transfer:
+                    # Move the unnumbered, DOWN device. Linux keeps its outer
+                    # socket in the LAN namespace. Only the WWAN helper raises it.
+                    pid, token = self.transfer
+                    command(IP, "link", "set", "dev", DEV, "alias", token)
+                    if pid:
+                        command(IP, "link", "set", "dev", DEV, "netns", str(pid))
+                    self.ifindex = None
+                    return {
+                        "state": "ready",
+                        "outer_local": lan.ip,
+                        "outer_peer": outer,
+                        "mtu": lan.mtu - 24,
+                    }
                 command(IP, "-4", "address", "add", t.local, "peer", f"{t.peer}/32", "dev", DEV)
                 command(IP, "link", "set", "dev", DEV, "mtu", str(lan.mtu - 24), "up")
                 self.current = (lan, t)
@@ -200,7 +239,7 @@ class Endpoint:
             state="up",
             interface=DEV,
             outer_local=lan.ip,
-            outer_peer=lan.gateway,
+            outer_peer=outer,
             **asdict(t),
             mtu=link["mtu"],
             rx=stats["rx"]["packets"],
@@ -210,15 +249,13 @@ class Endpoint:
         )
 
 
-def serve(name):
+def serve(endpoint):
     os.close(0)
-    endpoint = Endpoint(name)
     # fd 1 is a private duplex socket connected to the unprivileged parent. EOF tears everything down.
     with os.fdopen(os.dup(1), "rb") as pipe:
         try:
-            read_lan(name)
-            print('{"state":"waiting"}', flush=True)
-            while line := pipe.readline(512):
+            print(json.dumps({"state": "waiting", "pid": os.getpid()}), flush=True)
+            while line := pipe.readline(1024):
                 if not line.endswith(b"\n"):
                     break
                 try:
@@ -243,4 +280,7 @@ if __name__ == "__main__":
     # Parent handles foreground signals, including during a netlink operation.
     for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, signal.SIG_IGN)
-    serve(sys.argv[1])
+    read_lan(sys.argv[1])
+    remote = None if len(sys.argv) < 3 or sys.argv[2] == "-" else sys.argv[2]
+    transfer = (int(sys.argv[3]), sys.argv[4]) if len(sys.argv) == 5 else None
+    serve(Endpoint(sys.argv[1], remote, transfer=transfer))

@@ -3,10 +3,12 @@
 import hashlib
 import json
 import tarfile
+from datetime import date, datetime
 from pathlib import Path
 
 import zstandard
 
+from .firmware import state as firmware_state
 from .store import atomic, save
 
 DRIVER = "u-lte-emu/rootfs/lib/modules/4.4.153/ssd1317fb-spi.ko"
@@ -63,8 +65,96 @@ def import_driver(archive: Path, destination: Path):
     return index
 
 
+def usage_text(total):
+    """ultedisplayd 0x401b1a. This formatter differs from the alert shell script."""
+    units = ("B", "KB", "MB", "GB", "TB")
+    value = float(total)
+    idx = 0
+    if total >= 1024:
+        while value + 0.5 > 999 and idx < len(units) - 1:
+            value /= 1024
+            idx += 1
+    h = int(value * 100 + 0.5)
+    precision = 0 if h % 100 == 0 or h >= 10000 else 1 if h % 10 == 0 or h >= 1000 else 2
+    number = f"{h / 100:.{precision}f}"
+    unit = units[idx]
+    return number + (" " if len(number) + len(unit) < 7 else "") + unit
+
+
+def date_text(s):
+    if not (s.usage_period and s.cycle_start):
+        return None
+    try:
+        start = date.fromisoformat(s.cycle_start)
+        end = datetime.fromtimestamp(s.timestamp).date()
+    except (OSError, TypeError, ValueError, OverflowError):
+        return None
+    if end < start:
+        return None
+    return f"{start.month}/{start.day}-{end.month}/{end.day}"
+
+
+def signal_bars(point, page, count):
+    """ssd1317fb-spi %u. The large glyph preserves the outline of unlit bars."""
+    big = page in (3, 7, 46)
+    for i in range(5):
+        if big:
+            left = (9 if page == 7 else 8) + i * 10
+            height = 10 + i * 6
+            for dy in range(height):
+                edge = min(dy, height - 1 - dy)
+                inset = 2 if edge == 0 else 1 if edge == 1 else 0
+                for dx in range(7):
+                    lit = inset <= dx <= 6 - inset and (
+                        i < count or edge == 0 or dx in (inset, 6 - inset)
+                    )
+                    point(left + dx, 71 - dy, lit)
+        else:
+            bottom = 53 if page in (5, 9) else 46
+            for dy in range(4 + 2 * i):
+                for dx in range(2):
+                    point(25 + 3 * i + dx, bottom - dy, i < count)
+
+
+class DisplayClock:
+    """One physical display shared by all clients. Only elapsed time advances the program."""
+
+    def __init__(self):
+        self.command = None
+        self.since = self.tick = 0
+        self.ready = self.limit = 0
+        self.last = None
+
+    def step(self, command, now, days):
+        if self.command != command:
+            self.command, self.since, self.tick = command, now, -1
+        elapsed = max(0, now - self.since)
+        ticks = int(elapsed) - self.tick
+        self.tick = int(elapsed)
+        if command == "ready":
+            # Both firmware counters increment before selection and survive other branches.
+            if days:
+                self.ready = (self.ready + ticks) % 15
+                return self.ready
+            # Map 0..4,10..14 to two contiguous pages. Missing dates skip 5..9.
+            idx = min(self.ready, 5) if self.ready < 10 else self.ready - 5
+            if 5 <= self.ready < 10 and ticks:
+                ticks -= 1
+            idx = (idx + ticks) % 10
+            self.ready = idx + 5 if idx >= 5 else idx
+            return idx
+        if command == "data_limit":
+            self.limit = (self.limit + ticks) % 10
+            return self.limit
+        if command == "pending":
+            # The driver waits for the first %g before writing either adoption page.
+            return elapsed - 5
+        return elapsed
+
+
 class Panel:
     def __init__(self, directory):
+        self.clock = DisplayClock()
         self.screens = b""
         self.fonts = []
         try:
@@ -88,39 +178,74 @@ class Panel:
         return bool(self.screens)
 
     def render(
-        self, state, *, phase=0, locating=False, locate_phase=0, adoption="", active=False, progress=0
+        self,
+        state,
+        *,
+        phase=0,
+        now=None,
+        locating=False,
+        locate_phase=0,
+        configured=True,
+        lan_ready=True,
+        lan_ip="",
+        mac="",
+        first_config_age=None,
     ):
         if not self.ready:
             return None
-        scene = state.scene
-        sim_message = {
-            "no_sim": (7, " INSERT ", " SIM CARD"),
-            "pin": (2, " PIN CODE", " REQUIRED"),
-            "puk": (2, " PUK CODE", " REQUIRED"),
-        }
-        page = 0
-        if scene in sim_message:
+        status = firmware_state(state)
+        days = date_text(state)
+        message = None
+        if locating:
+            command = "locating"
+        elif state.sim == "absent":
+            message = 7, " INSERT ", " SIM CARD"
+        elif state.sim_incompatible:
+            message = 9, " CHECK ", " SIM CARD"
+        elif state.sim == "puk":
+            message = 2, " PUK CODE", " REQUIRED"
+        elif configured and (state.sim == "pin" or (state.pin_lock and state.pin_verified is False)):
+            message = 2, " PIN CODE", " REQUIRED"
+        elif not lan_ready:
+            command = "obtaining_ip"
+        elif first_config_age is not None and 0 <= first_config_age < 1:
+            command = "first_config"
+        elif not configured:
+            command = "pending"
+        else:
+            command = status
+        if message:
+            command = "sim_message"
+        if now is not None:
+            phase = self.clock.step(command, now, days)
+            if command == "modem_init" or phase < 0:
+                return self.clock.last or (0, self.screens[1024:2048])
+
+        animation = max(0, int(phase * 4) - 1) % 4
+        if locating:
+            logo = self.screens[1024:2048]
+            result = 0, bytes(1024) if int(locate_phase) % 2 else logo[:640] + bytes(384)
+            if now is not None:
+                self.clock.last = result
+            return result
+        if message:
             page = 37
-        elif scene == "offline":
-            page = 33
-        elif scene == "searching":
-            page = 23 + phase % 4
-        elif scene in ("registered", "connecting"):
-            page = 11 + phase % 4
-        elif scene == "disconnected":
-            page = 31
-        elif scene == "unreachable":
-            page = 30
-        elif scene == "quota":
-            page = 29
-        elif state.connected:
-            page = ((4, 5, 3) if active else (8, 9, 7))[(phase // 5) % 3]
-            if scene == "limited":
-                page = 8
-            elif scene == "standby" and adoption == "adopting":
-                page = 10
-            elif scene == "standby" and adoption == "pending" and phase % 20 >= 15:
-                page = 27
+        elif command == "obtaining_ip":
+            page = 15 + animation
+        elif command == "first_config":
+            page = 41 + int(first_config_age * 4)
+        elif command == "pending":
+            page = 27 + int(phase // 5) % 2
+        elif command == "ready":
+            first, usage, last = (4, 5, 3) if state.failover else (8, 9, 7)
+            rotation = (first, usage, last) if days else (first, last)
+            page = rotation[int(phase // 5) % len(rotation)]
+        elif command == "data_limit":
+            page = 9 if days and phase % 10 >= 5 else 29
+        elif command in ("searching", "connecting", "sim_activation"):
+            page = {"searching": 23, "connecting": 11, "sim_activation": 37}[command] + animation
+        else:
+            page = 0
         start = (2 * page + 1) * 1024
         pixels = bytearray(self.screens[start : start + 1024])
 
@@ -149,31 +274,33 @@ class Panel:
                         point(x + bit, y + row, bits & (1 << bit))
                 x += width
 
-        # Erase the unused bars from the original full-strength art, retaining the rounded caps.
         if page in (3, 4, 5, 7, 8, 9):
-            big = page in (3, 7)
-            x = (8 if page == 3 else 9) if big else 25
-            y = 38 if big else (42 if page in (5, 9) else 35)
-            for i in range(state.bars or 0, 5):
-                rectangle(x + i * (10 if big else 3), y, 7 if big else 2, 34 if big else 12)
-            if scene == "limited":
+            signal_bars(point, page, state.bars or 0)
+            if page in (4, 8) and state.saving:
                 rectangle(0, 70, 60, 40)
                 label("LIMITING", 80, x=8)
                 label("SPEED", 90, x=17)
             elif page in (5, 9):
-                total = (state.rx + state.tx) / 1024**3
-                label("01-30" if state.source == "mock" else "USAGE", 66, 1)
-                value = f"{total:.2f} GB" if total < 10 else f"{total:.1f} GB"
-                label(value if state.usage_period else "--", 82, 2)
+                label(days, 66, 1)
+                label(usage_text(state.rx + state.tx), 82, 2)
             else:
                 label(state.rat or "--", 97)
-        elif page == 37:
-            x, first, second = sim_message[scene]
+        elif message:
+            x, first, second = message
             rectangle(0, 67, 80, 50)
             label(first, 67, x=x)
             label(second, 77, x=2)
-        elif page == 10:
-            rectangle(12, 81, round(min(100, max(0, progress)) * 42 / 100), 2, True)
-        if locating and locate_phase % 2 == 0:
-            pixels = bytearray(b ^ 255 for b in pixels)
-        return page, bytes(pixels)
+        elif page == 29:
+            rectangle(0, 50, 80, 60)
+            label(" CHECK ", 67, x=11)
+            label(" ACCOUNT", 77, x=5)
+        elif page == 28:
+            for i, octet in enumerate(lan_ip.split(".") if lan_ip else ["--"] * 4):
+                left, right = ((3, 33), (33, 58))[i % 2]
+                label(octet, 29 + i // 2 * 13, x=left + (right - left - len(octet) * 6) // 2)
+            for i, group in enumerate(mac.upper().split(":") if mac else ["--"] * 6):
+                label(group, 83 + i // 3 * 14, x=7 + i % 3 * 19)
+        result = page, bytes(pixels)
+        if now is not None:
+            self.clock.last = result
+        return result

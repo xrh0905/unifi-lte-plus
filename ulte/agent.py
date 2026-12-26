@@ -6,21 +6,25 @@ import json
 import re
 import time
 import zlib
+from dataclasses import replace
 
 import aiohttp
 
-from . import FIRMWARE, discovery, inform
+from . import FIRMWARE, HOST, discovery, inform
+from .controller import InformTarget
 from .events import Reports
-from .modem import ModemBackend, Snapshot
+from .modem import MockModem, ModemBackend, Snapshot
 from .nethelper import Tunnel
 from .payload import Payload
-from .settings import parse_settings
+from .settings import parse_settings, profile_command
 from .store import save
+from .system import HostStats, uptime
 
 GRE_KEYS = ("lte.gre.tunnel.ip", "lte.gre.tunnel.netmask", "lte.gre.tunnel.peer")
 MAX_REPLY = 2 * 1024**2
 LOCATE_ON = ("set-locate", "locate", "locate-on")
 LOCATE_OFF = ("unset-locate", "unlocate", "locate-off")
+LTE_COMMANDS = ("lte-verify-pin", "lte-set-profile", "lte-check-connectivity", "lte-reset-usage")
 PROTOCOL_ERRORS = (
     ConnectionError,
     TimeoutError,
@@ -56,19 +60,45 @@ def safe_version(value):
 
 class Agent:
     def __init__(
-        self, lan, modem: ModemBackend, network, journal, directory, resolve=discovery.candidates
+        self,
+        lan,
+        modem: ModemBackend,
+        network,
+        journal,
+        directory,
+        resolve=discovery.candidates,
+        *,
+        standalone=False,
     ):
         self.lan, self.modem, self.network, self.journal = lan, modem, network, journal
         self.resolve = resolve
+        self.standalone = standalone
         self.file = directory / "adoption.json"
-        self.state = json.loads(self.file.read_text()) if self.file.exists() else {}
+        self.state = json.loads(self.file.read_text()) if not standalone and self.file.exists() else {}
+        self.needs_credentials = bool(
+            getattr(modem, "managed_data", False)
+            and self.state.get("desired_settings", {}).get("username_configured")
+        )
+        self.manual = (
+            InformTarget.parse(self.state["inform_url"], lan) if self.state.get("inform_url") else None
+        )
+        self.force_inform = False
         self.mac = self.state.setdefault("mac", lan.mac)
-        save(self.file, self.state)
+        if not standalone:
+            save(self.file, self.state)
         self.boot = time.monotonic()
         self.locating = False
         self.locate_started = 0
+        self.locate_until = 0
+        self.first_config = None
+        # ultedisplayd latches reception of lte.1.status, regardless of its
+        # enabled value. A previously pending profile may be applied on restart.
+        self.lte_configured = any(
+            "profile_enabled" in self.state.get(name, {}) for name in ("settings", "desired_settings")
+        )
+        self.last_lte_command = None
         self.last_locate = None
-        self.status = "discovering"
+        self.status = "disabled" if standalone else "discovering"
         self.http = None
         self.address = None
         self.method = None
@@ -76,6 +106,7 @@ class Agent:
         self.interval = 3
         self.failures = 0
         self.payload = Payload()
+        self.host_stats = HostStats(lan.name)
         self.wake = asyncio.Event()
         self.lock = asyncio.Lock()
         self.last_error = ""
@@ -83,6 +114,7 @@ class Agent:
         self._resolved = []
         self._expires = 0
         self._tunnel = None
+        self._probed = None
         self.radio = modem.read()
         self.reports = Reports(self.state.setdefault("reports", {}), journal)
         self.unsubscribe = modem.subscribe(self.changed)
@@ -106,13 +138,28 @@ class Agent:
         old = self.radio
         if old == new or not self.accept(new):
             return
-        if (
+        if (old.scene, old.issue, old.generation) != (new.scene, new.issue, new.generation):
+            self.journal.record("LTE", new.scene + (" · " + new.issue if new.issue else ""))
+        pending = (
             self.adopted
             and "settings" in self.state
             and self.reports.observe(old, new, self.state["settings"])
-        ):
+        )
+        if pending:
             save(self.file, self.state)
-        self.wake.set()
+        # Do not increase inform frequency for counter samples or radio noise alone.
+        if pending or (old.scene, old.generation, old.bars, old.failover, old.saving) != (
+            new.scene,
+            new.generation,
+            new.bars,
+            new.failover,
+            new.saving,
+        ):
+            self.wake.set()
+
+    @property
+    def hostname(self):
+        return HOST if self.radio.source == "mock" else "ULTE-Plus"
 
     @property
     def firmware(self):
@@ -124,12 +171,17 @@ class Agent:
 
     @property
     def uptime(self):
+        return uptime()
+
+    @property
+    def service_uptime(self):
         return int(time.monotonic() - self.boot)
 
     def public(self):
         return {
             "status": self.status,
             "controller": self.address,
+            "inform_url": self.manual.url() if self.manual else None,
             "source": self.method,
             "adopted": self.adopted,
             "last_inform": self.last_inform,
@@ -138,12 +190,16 @@ class Agent:
             "error": self.last_error,
             "locating": self.locating,
             "last_locate": self.last_locate,
+            "last_lte_command": self.last_lte_command,
             "interval": self.interval,
             "received": self.state.get("received"),
             "applied": self.state.get("applied"),
             "fields": self.state.get("fields", {}),
             "config_error": self.state.get("config_error"),
             "settings": self.state.get("settings"),
+            "pending_settings": self.state.get("desired_settings")
+            if self.state.get("config_error")
+            else None,
             "reports": self.reports.public(self.radio, self.state.get("settings", {})),
         }
 
@@ -154,6 +210,7 @@ class Agent:
 
     def set_locating(self, active, origin, command=None):
         self.last_locate = {"source": origin, "command": command, "time": int(time.time())}
+        self.locate_until = time.monotonic() + 30 if active and command == "locate" else 0
         if self.locating == active:
             return
         self.locating = active
@@ -182,10 +239,18 @@ class Agent:
             k: v for k, v in self.state.items() if k in ("mac", "firmware_version", "firmware_source")
         }
         self.reports = Reports(self.state.setdefault("reports", {}), self.journal)
+        self.manual = None
+        self.needs_credentials = False
+        self.address = self.method = None
         save(self.file, self.state)
         self.locating = False
         self.last_locate = None
+        self.last_lte_command = None
+        self.locate_until = 0
+        self.first_config = None
+        self.lte_configured = False
         self._tunnel = None
+        self._probed = None
         await self.network.apply(None)
         if not await self.apply_profile({}):
             self.journal.record("LTE", "模组清除配置未确认")
@@ -223,6 +288,7 @@ class Agent:
             self.state["applied"] = self.state["desired_version"]
             if settings is not None:
                 self.state["settings"] = settings
+                self.lte_configured |= "profile_enabled" in settings
                 self.reports.observe(None, self.radio, settings)
             self.transition("provisioning")
         save(self.file, self.state)
@@ -242,30 +308,108 @@ class Agent:
             raise ValueError("missing management config")
         if "use_aes_gcm" in mg:
             self.state["gcm"] = mg["use_aes_gcm"] == "true"
+        if mg.get("cfgversion") and self.state.get("received", "?") == "?" and version != "?":
+            self.first_config = time.monotonic()
         self.state["received"] = version
         if kv is not None:
             # Persist only necessary, bounded network fields. No raw mgmt_cfg/system_cfg or SIM secrets.
             self.state["fields"] = {
                 k: "string" for k in list(kv)[:2048] if re.fullmatch(r"lte\.[a-z0-9_.-]{1,70}", k)
             }
+            self.lte_configured |= bool(kv.get("lte.1.status"))
             profile = parse_settings(kv)
+            if hasattr(self.modem, "profile_credentials"):
+                self.modem.profile_credentials(
+                    kv.get("lte.1.username", ""), kv.get("lte.1.password", "")
+                )
+            self.needs_credentials = False
             self.state["desired_settings"] = profile
             disabled = profile.get("enabled") is False or profile.get("profile_enabled") is False
             self.state["desired"] = {} if disabled else {k: kv[k][:64] for k in GRE_KEYS if k in kv}
             self.state["desired_version"] = version
             save(self.file, self.state)
+            if profile["pin_requested"] and profile["pin_configured"] and self.radio.sim == "pin":
+                await self.lte_command("lte-verify-pin", {"lte-pin-code": kv["lte.simpin.pin"]})
             await self.configure()
         else:
             save(self.file, self.state)
             self.transition("adopting")
         self.interval = 3 if self.state.get("config_error") else 1
 
+    async def lte_command(self, action, msg):
+        """Handle known LTE actions only after the controller has adopted this device."""
+        outcome = "unverified"
+        simulated = isinstance(self.modem, MockModem)
+        if action == "lte-verify-pin":
+            pin = msg.get("lte-pin-code")
+            outcome = (
+                "local_only" if isinstance(pin, str) and re.fullmatch("[0-9]{4,8}", pin) else "invalid"
+            )
+            if outcome == "local_only" and hasattr(self.modem, "controller_pin"):
+                outcome = await self.modem.controller_pin(pin)
+        elif action == "lte-set-profile":
+            try:
+                profile = profile_command(msg)
+            except ValueError:
+                outcome = "invalid"
+            else:
+                if self.state.get("config_error") or "settings" not in self.state:
+                    outcome = "not_ready"
+                elif hasattr(self.modem, "controller_profile"):
+                    outcome = await self.modem.controller_profile(
+                        profile, msg.get("lte-username", ""), msg.get("lte-password", "")
+                    )
+                elif simulated:
+                    # An ephemeral override. A new setparam restores controller policy.
+                    proposed = {**self.state["settings"], **profile}
+                    if await self.apply_profile(proposed) and self.radio.apn == profile["apn"]:
+                        outcome = "simulated"
+        elif action == "lte-check-connectivity" and "settings" in self.state:
+            outcome = await self.check_connectivity()
+        self.last_lte_command = {"action": action, "outcome": outcome, "time": int(time.time())}
+        self.journal.record("UniFi", action + " · " + outcome)
+        self.interval = 1
+
+    async def check_connectivity(self):
+        sample = self.radio
+        if isinstance(self.modem, MockModem):
+            outcome = "simulated"
+        elif hasattr(self.network, "check_connectivity"):
+            self._probed = sample.generation
+            reachable = await self.network.check_connectivity()
+            if sample.generation != self.radio.generation:
+                return "unconfirmed"
+            outcome = {True: "ok", False: "unreachable", None: "unconfirmed"}[reachable]
+            sample = replace(self.radio, reachable=reachable)
+        else:
+            return "unverified"
+        if self.reports.connectivity(sample):
+            save(self.file, self.state)
+            self.wake.set()
+        return outcome
+
+    async def check_new_session(self):
+        # uiwwand_event.sh invokes the same check once after bringing up
+        # the tunnel on EVENT_CONNECTED. Never poll it on every heartbeat.
+        if (
+            self.radio.owned
+            and self.radio.connected
+            and self.adopted
+            and self.radio.generation != self._probed
+            and "settings" in self.state
+            and self.network.status.get("mode") == "forward"
+            and self.network.status["state"] == "up"
+        ):
+            outcome = await self.check_connectivity()
+            if outcome != "ok":
+                self.journal.record("LTE", "连接检查 · " + outcome)
+
     async def handle(self, msg, ip):
         if not isinstance(msg, dict):
             raise TypeError("invalid response")
         kind = msg.get("_type")
         if kind == "noop":
-            self.interval = max(2, min(300, int(msg.get("interval", 10))))
+            self.interval = max(10, min(300, int(msg.get("interval", 10))))
             if self.locating:
                 self.interval = min(3, self.interval)
             if not self.adopted:
@@ -290,6 +434,8 @@ class Agent:
                 enabled = action in LOCATE_ON and msg.get("enabled", True) not in (False, "false", "0")
                 self.set_locating(enabled, "UniFi", action)
                 self.interval = 1
+            elif self.adopted and kind == "cmd" and action in LTE_COMMANDS:
+                await self.lte_command(action, msg)
             elif action == "upgrade" and self.adopted:
                 version = msg.get("version")
                 if isinstance(version, str) and re.fullmatch(
@@ -308,7 +454,38 @@ class Agent:
                 digest = hashlib.sha256(str(action).encode()).hexdigest()[:10]
                 self.journal.record("UniFi", "未执行未知命令 #" + digest)
 
+    async def set_inform(self, value):
+        """Apply a manual endpoint or null for automatic selection. Never clear adoption."""
+        if self.standalone:
+            raise ValueError("disabled")
+        target = None if value is None else InformTarget.parse(value, self.lan)
+        async with self.lock:
+            updated = dict(self.state)
+            if target is None:
+                updated.pop("inform_url", None)
+            else:
+                updated["inform_url"] = target.url()
+            save(self.file, updated)
+            self.state = updated
+            self.manual = target
+            self.address = self.method = self.last_inform = self.http = None
+            self._expires = self.failures = 0
+            self.force_inform = True
+            self.transition("discovering")
+            self.journal.record("UniFi", "手动指定 inform 地址" if target else "恢复默认 inform 地址")
+            self.wake.set()
+        return target.url() if target else None
+
     async def targets(self):
+        if self.standalone:
+            return []
+        if self.manual:
+            if time.monotonic() >= self._expires:
+                self.address, self.method = None, "set-inform"
+                addresses = await self.manual.resolve(self.lan)
+                self._resolved = [(ip, "set-inform") for ip in addresses]
+                self._expires = time.monotonic() + 60
+            return self._resolved
         if self.adopted:
             return [(self.state["controller"], "已纳管")]
         if time.monotonic() >= self._expires:
@@ -317,16 +494,19 @@ class Agent:
         return self._resolved
 
     async def exchange(self, client, ip, notification=None):
-        url = f"http://{ip}:8080/inform"
+        target = self.manual or InformTarget(ip, 8080, "http")
+        url = target.url()
         key = self.state.get("authkey", inform.DEFAULT_AUTHKEY)
         data = json.dumps(self.payload.build(self, url, notification)).encode()
         pkt = inform.encode(data, self.mac, key, gcm=self.state.get("gcm", True))
         try:
             async with client.post(
-                url,
+                target.url(ip),
+                server_hostname=target.host if target.scheme == "https" else None,
                 data=pkt,
                 allow_redirects=False,
                 headers={
+                    "Host": target.authority,
                     "Content-Type": "application/x-binary",
                     "User-Agent": "AirControl Agent v1.0",
                 },
@@ -379,7 +559,10 @@ class Agent:
             return
         item = reports.queue[0]
         try:
-            status, reply = await self.exchange(client, self.state["controller"], item["payload"])
+            ip = self.address if self.manual else self.state["controller"]
+            if not ip:
+                return
+            status, reply = await self.exchange(client, ip, item["payload"])
             if status != 200:
                 reports.failed(item, f"HTTP {status}")
             elif isinstance(reply, dict) and reply.get("_type") == "noop":
@@ -394,9 +577,19 @@ class Agent:
         while True:
             await asyncio.sleep(3)
             async with self.lock:
+                if self.locate_until and time.monotonic() >= self.locate_until:
+                    self.set_locating(False, "UniFi", "locate-timeout")
+                if self.state.get("config_error") == "modem_not_confirmed" and not getattr(
+                    self.modem, "busy", False
+                ):
+                    await self.configure()
+                    if not self.state.get("config_error"):
+                        self.wake.set()
+                    continue
                 if self._tunnel:
                     previous = self.network.status["state"]
                     current = await self.network.apply(self._tunnel)
+                    await self.check_new_session()
                     if previous != current["state"]:
                         self.journal.record("GRE", current["state"])
                         if current["state"] == "error":
@@ -421,7 +614,8 @@ class Agent:
                 # Coalesce bursts of modem signals without bypassing a retry backoff.
                 if self.wake.is_set():
                     self.wake.clear()
-                    next_inform = min(next_inform, earliest_inform)
+                    next_inform = 0 if self.force_inform else min(next_inform, earliest_inform)
+                    self.force_inform = False
                 if time.monotonic() >= next_inform:
                     try:
                         async with self.lock:
@@ -434,7 +628,7 @@ class Agent:
                             "unreachable"
                             if isinstance(exc, (ConnectionError, TimeoutError))
                             else "protocol_error",
-                            type(exc).__name__,
+                            "controller_dns" if exc.args == ("controller_dns",) else type(exc).__name__,
                         )
                     next_inform = time.monotonic() + self.interval
                     earliest_inform = next_inform if self.failures else time.monotonic() + 1

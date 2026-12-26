@@ -21,8 +21,12 @@ class ModemTests(unittest.TestCase):
             if not state.registered:
                 self.assertIsNone(state.bars)
                 self.assertNotIn("lte_rssi", fields)
-            self.assertEqual(fields["lte_connected"] == "yes", state.connected)
-            self.assertFalse(fields["lte_failover"])
+            if state.sim == "unknown":
+                self.assertEqual(fields, {})
+            else:
+                self.assertEqual(fields["lte_connected"] == "yes", state.connected)
+                self.assertEqual(fields["lte_pdptype"], "IPV4")
+            self.assertNotIn("lte_failover", fields)
             self.assertEqual("lte_imei" in fields, state.sim != "unknown")
             self.assertEqual("lte_iccid" in fields, state.sim not in ("unknown", "absent"))
         stop()
@@ -52,13 +56,11 @@ class ModemTests(unittest.TestCase):
         self.assertIsNone(panel.render(m.read()))
         panel.fonts = [bytes(8 * n) for _, n, _ in FONTS]
         panel.screens = bytes([255]) * 102400
-        _, normal = panel.render(m.read())
-        _, inverse = panel.render(m.read(), locating=True)
-        self.assertEqual(inverse, bytes(255 - b for b in normal))
-        self.assertEqual(panel.render(m.read(), phase=1, locating=True, locate_phase=0)[1], inverse)
-        self.assertEqual(panel.render(m.read(), phase=0, locating=True, locate_phase=1)[1], normal)
-        self.assertEqual(panel.render(m.read(), adoption="pending", phase=16)[0], 27)
-        self.assertEqual(panel.render(m.read(), adoption="adopting")[0], 10)
+        self.assertEqual(panel.render(m.read(), locating=True), (0, bytes([255]) * 640 + bytes(384)))
+        self.assertEqual(panel.render(m.read(), locating=True, locate_phase=1), (0, bytes(1024)))
+        self.assertEqual(panel.render(m.read(), configured=False, phase=0)[0], 27)
+        self.assertEqual(panel.render(m.read(), configured=False, phase=5)[0], 28)
+        self.assertEqual(panel.render(m.read(), first_config_age=0)[0], 41)
 
     @unittest.skipUnless(Path(".local/oled/index.json").exists(), "local OEM import not present")
     def test_local_panel(self):

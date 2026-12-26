@@ -14,7 +14,10 @@ async def run():
     async with Lab() as lab, async_playwright() as pw:
         await lab.agent.handle(MGMT, LAN.gateway)
         settings = {
-            "lte.1.auth": "chap",
+            "lte.1.auth": "CHAP",
+            "lte.1.status": "enabled",
+            "lte.1.externalantenna": "enabled",
+            "lte.1.poepassthrough": "disabled",
             "lte.1.username": "do-not-display",
             "lte.1.password": "private-example",
             "lte.1.apn": "test.example",
@@ -57,9 +60,12 @@ async def run():
         await page.fill("#password", TEST_PASSWORD)
         await page.click("#login button")
         await expect(page.locator("#scene")).to_have_text("待命")
+        assert await page.evaluate("bytes(12345)") == "12.06 KiB"
         await expect(page.locator("#profile")).to_contain_text("CHAP")
         await expect(page.locator("#profile")).not_to_contain_text("do-not-display")
         await expect(page.locator("#profile")).not_to_contain_text("private-example")
+        await expect(page.locator("#hardware")).to_contain_text("外置天线开启")
+        await expect(page.locator("#hardware")).to_contain_text("PoE 直通关闭")
         await expect(page.locator("#limits")).to_contain_text("2.00 GiB")
         await expect(page.locator("#limitNotice")).to_be_visible()
         await expect(page.locator("#reportState")).to_have_text("等待事件")
@@ -72,6 +78,16 @@ async def run():
                 assert await page.evaluate("""Array.from(document.getElementById('panel')
                     .getContext('2d').getImageData(0,0,64,128).data).some(x=>x>0)""")
                 await page.screenshot(path=f".local/oled/check-{width}.png", full_page=True)
+        await page.fill("#informAddress", "set-inform http://controller.example:8080/inform")
+        await page.click("#applyInform")
+        await expect(page.locator("#controller")).to_contain_text("controller.example")
+        await expect(page.locator("#autoInform")).to_be_visible()
+        assert await page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+        await page.click("#autoInform")
+        await expect(page.locator("#autoInform")).to_be_hidden()
+        await expect(page.locator("#informAddress")).to_have_value("")
+        # The test lab has no inform loop. Emulate the successful reconnect after restore.
+        await lab.agent.handle({"_type": "noop"}, LAN.gateway)
         await page.click("#resetUsage")
         await expect(page.locator("#nextLimit")).to_contain_text("50%")
         await page.click("#advance")
@@ -83,6 +99,9 @@ async def run():
         await expect(page.locator("#reportTotals")).to_contain_text("提醒 50%")
         await page.click("#advance")
         await expect(page.locator("#limitNotice")).to_contain_text("达到提醒值")
+        await expect(page.locator("#nextLimit")).to_contain_text("超额区间中点")
+        await page.click("#advance")
+        await expect(page.locator("#nextLimit")).to_contain_text("达到用量上限")
         await page.click("#advance")
         await expect(page.locator("#scene")).to_have_text("额度耗尽")
         await expect(page.locator("#advance")).to_be_disabled()

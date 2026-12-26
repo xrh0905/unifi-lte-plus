@@ -1,0 +1,6 @@
+# Replace 1-1 with the USB *parent* of exactly one device. Do not use 1-1:1.2.
+# Keep ModemManager's 77-mm-simtech-port-types.rules in place.
+ACTION!="add|change|move|bind", GOTO="ulte_sim7600_end"
+SUBSYSTEM!="tty|usbmisc|net", GOTO="ulte_sim7600_end"
+SUBSYSTEMS=="usb", KERNELS=="1-1", ATTRS{idVendor}=="1e0e", ATTRS{idProduct}=="9001|9003", ENV{ID_MM_PHYSDEV_UID}="ulte-lab"
+LABEL="ulte_sim7600_end"

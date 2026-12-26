@@ -27,7 +27,7 @@
 <main class="wrap">
   <section id="auth" hidden>
     <article class="card preview">
-      <div class="heading"><h2>OLED</h2><a href="/oled" class="button">单独查看 ↗</a></div>
+      <div class="heading"><h2>OLED</h2><a href="/oled" class="button">打开 ↗</a></div>
       <div class="stage">
         <div class="hardware">
           <div class="glass"><canvas id="preview" width="64" height="128" aria-label="OLED"></canvas></div>
@@ -37,7 +37,7 @@
       <div class="caption" id="previewCaption">读取中</div>
     </article>
     <form id="login" class="card">
-      <h1>管理登录</h1>
+      <h1>登录</h1>
       <input type="hidden" autocomplete="username" name="username" value="admin">
       <label for="password">管理员密码</label>
       <input id="password" required type="password" autocomplete="current-password" maxlength="256">
@@ -47,6 +47,7 @@
       <details>
         <summary>忘记密码</summary>
         <code>uv run unifi-lte-plus reset-password</code>
+        <p>SIM7600 纳管模式加 <code>--sim7600</code>，本机独立模式加 <code>--standalone</code>，局域网独立模式加 <code>--lan-view</code>。</p>
       </details>
     </form>
   </section>
@@ -80,6 +81,46 @@
         </div>
         <div class="metrics" id="metrics"></div>
         <dl id="modem"></dl>
+        <p class="note" id="radioIssue"></p>
+      </article>
+
+      <article class="card" id="systemCard" hidden>
+        <div class="heading"><h2>系统资源</h2></div>
+        <div id="resources">
+          <div class="usageLine"><span>CPU</span><strong id="cpuText"></strong></div>
+          <progress id="cpuUse" max="100" aria-label="CPU 使用率"></progress>
+          <div class="usageLine"><span>内存</span><strong id="memText"></strong></div>
+          <progress id="memUse" max="100" aria-label="内存使用率"></progress>
+          <dl id="systemData"></dl>
+        </div>
+      </article>
+      <article class="card control" id="realControl" hidden>
+        <div class="heading"><h2>本机操作</h2><span class="badge" id="access"></span></div>
+        <p class="note" id="controlHint"></p>
+        <form id="connection" autocomplete="off" hidden>
+          <div id="manualProfile">
+          <label for="apn">APN</label>
+          <input id="apn" maxlength="100" placeholder="留空自动选择" autocapitalize="off" spellcheck="false">
+          <details id="credentials">
+            <summary>运营商认证</summary>
+            <label for="account">用户名</label>
+            <input id="account" maxlength="127" autocapitalize="off" spellcheck="false" autocomplete="off">
+            <label for="passcode">密码</label>
+            <input id="passcode" type="password" maxlength="127" autocomplete="new-password">
+            <small>需要填写 APN，认证方式由网络协商。</small>
+          </details>
+          <label class="check"><input type="checkbox" id="roaming"> 允许本次连接漫游</label>
+          </div>
+          <button id="dial" class="primary">建立数据会话</button>
+        </form>
+        <form id="pinForm" autocomplete="off" hidden>
+          <label for="simPin">SIM PIN</label>
+          <input id="simPin" type="password" inputmode="numeric" minlength="4" maxlength="8"
+                 pattern="[0-9]{4,8}" required autocomplete="new-password">
+          <button class="primary">验证一次</button>
+        </form>
+        <button type="button" id="disconnect" hidden>断开本次会话</button>
+        <p id="actualResult" aria-live="polite"></p>
       </article>
 
       <article class="card control" id="mockControl" hidden>
@@ -101,26 +142,57 @@
         <p id="result" aria-live="polite"></p>
       </article>
 
-      <article class="card adoption">
-        <div class="heading"><h2>UniFi 纳管</h2><span class="badge" id="adopt"></span></div>
+      <article class="card" id="hardwareCard" hidden>
+        <div class="heading"><h2>蜂窝模组</h2><span class="badge" id="protocol"></span></div>
+        <dl id="physical"></dl>
+      </article>
+      <article class="card" id="sessionCard" hidden>
+        <div class="heading"><h2>数据会话</h2><span class="badge" id="bearer"></span></div>
+        <dl id="sessionData"></dl>
+      </article>
+      <article class="card adoption" id="adoptionCard">
+        <div class="heading"><h2>UniFi Network</h2><span class="badge" id="adopt"></span></div>
         <dl id="controller"></dl>
         <p class="note" id="hint"></p>
+        <form id="informForm" autocomplete="off">
+          <label for="informAddress">Inform 地址</label>
+          <div class="informLine">
+            <input id="informAddress" type="text" required maxlength="350" autocapitalize="off"
+              spellcheck="false" placeholder="http://unifi.example.com:8080/inform">
+            <button id="applyInform" type="submit">设置地址</button>
+            <button id="autoInform" type="button" hidden>恢复默认</button>
+          </div>
+          <small id="informHelp"></small>
+          <p id="informResult" role="status"></p>
+        </form>
       </article>
-      <article class="card tunnel">
+      <article class="card tunnel" id="tunnelCard">
         <div class="heading"><h2>GRE 隧道</h2><span class="badge" id="gre"></span></div>
         <dl id="tunnel"></dl>
         <p class="note" id="guard"></p>
       </article>
 
+      <article class="card configuration" id="statistics" hidden>
+        <div class="heading"><h2>运行统计</h2></div>
+        <div class="settings">
+          <section><h3>蜂窝流量</h3><dl id="traffic"></dl></section>
+          <section><h3 id="interfaceTitle">管理接口</h3><dl id="interfaceData"></dl></section>
+          <section><h3>LTE 字段</h3><dl id="lteData"></dl></section>
+          <section id="resourceSlot" hidden><h3>系统资源</h3></section>
+        </div>
+        <details id="previewDetails"><summary>Inform 预览</summary>
+          <pre id="informPreview"></pre>
+        </details>
+      </article>
       <article class="card configuration" id="config" hidden>
-        <h2>LTE 配置</h2>
+        <h2 id="configTitle">LTE 配置</h2>
         <div class="settings">
           <dl id="profile"></dl><dl id="limits"></dl><dl id="hardware"></dl>
         </div>
       </article>
 
       <article class="card reports" id="reports" hidden>
-        <div class="heading"><h2>用量与上报</h2><span id="reportState" class="badge"></span></div>
+        <div class="heading"><h2>用量与通知</h2><span id="reportState" class="badge"></span></div>
         <div class="usageLine"><strong id="usageText"></strong><small id="usagePercent"></small></div>
         <progress id="usageProgress" max="100" aria-label="用量占比"></progress>
         <p id="nextLimit"></p>
@@ -133,7 +205,7 @@
         <p class="note" id="delivery" aria-live="polite"></p>
       </article>
       <article class="card journal">
-        <div class="heading"><h2>近期事件</h2><small>本次运行</small></div>
+        <div class="heading"><h2>近期事件</h2></div>
         <ol id="events"></ol>
       </article>
     </div>

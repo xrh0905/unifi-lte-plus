@@ -6,6 +6,7 @@ import re
 import time
 from typing import NamedTuple
 
+from .firmware import cutoff, state, transition
 from .modem import Snapshot
 
 MAX_PENDING = 32
@@ -19,21 +20,27 @@ class Limit(NamedTuple):
 
 
 def limits(settings) -> list[Limit]:
-    """Round percentage crossings up to the first whole byte. Cutoff wins ties."""
+    """Notify at whole-byte crossings below the adjusted cutoff. Cutoff wins ties."""
     soft, hard = settings.get("soft", 0), settings.get("hard", 0)
     if settings.get("enabled") is False or settings.get("profile_enabled") is False:
         return []
+    stop = cutoff(hard)
     steps = {}
-    if soft > 0 and (hard <= 0 or hard >= soft):
-        for p in sorted(settings.get("thresholds", [])):
-            if 0 < p < 100:
-                n = (soft * p + 99) // 100
+    # The usage branch of uiwwand_event.sh requires both keys, including explicit zero.
+    if "soft" in settings and "hard" in settings:
+        for p in settings.get("thresholds", [])[:8]:
+            n = soft * p // 100
+            if 0 < p < 100 and 0 < n and (not stop or n < stop):
                 steps[n] = Limit(n, f"提醒 {p}%", "EVT_LTE_Threshold")
-        event = "EVT_LTE_HardLimitUsed" if hard > 0 else "EVT_LTE_Threshold"
-        steps[soft] = Limit(soft, "达到提醒值", event)
-    if hard > 0:
-        steps[hard] = Limit(hard, "达到用量上限", "EVT_LTE_HardLimitCutoff")
-    return list(steps.values())
+        if soft > 0 and (not stop or soft < stop):
+            steps[soft] = Limit(soft, "达到提醒值", "EVT_LTE_HardLimitUsed")
+        if 0 <= soft < stop:
+            middle = (soft + stop) // 2
+            if soft < middle < stop:
+                steps[middle] = Limit(middle, "超额区间中点", "EVT_LTE_HardLimitUsed")
+    if stop > 0:
+        steps[stop] = Limit(stop, "达到用量上限", "EVT_LTE_HardLimitCutoff")
+    return [steps[k] for k in sorted(steps)]
 
 
 def display(n):
@@ -56,32 +63,6 @@ def usage_payload(step, used, settings):
         if step.event == "EVT_LTE_HardLimitUsed":
             data["hard_data_left"] = display(max(0, settings["hard"] - used))
     return data
-
-
-def transition(old: Snapshot, new: Snapshot):
-    """Prefer the underlying SIM or quota change over its connection side effects."""
-    if new.sim == "unknown":
-        if old.connected:
-            return "DISCONNECTED", "MODEM_INIT"
-    elif new.sim == "absent" and old.sim != "absent":
-        return "SIM_REMOVED", "SIM_ACTIVATION"
-    elif new.sim == "ready" and old.sim != "ready":
-        return "SIM_READY", "SEARCHING"
-    elif old.sim == "unknown":
-        return "MODEM_READY", "SIM_ACTIVATION"
-    elif new.scene == "quota" and old.scene != "quota":
-        return "DATA_LIMIT_REACHED", "DATA_LIMIT"
-    elif old.scene == "quota" and new.scene != "quota":
-        return "DATA_LIMIT_CLEARED", "READY" if new.connected else "CONNECTING"
-    elif old.registered and not new.registered:
-        return "UNREGISTERED", "SEARCHING"
-    elif old.connected and not new.connected:
-        return "DISCONNECTED", "CONNECTING"
-    elif new.connected and not old.connected:
-        return "CONNECTED", "READY"
-    elif new.registered and not old.registered:
-        return "REGISTERED", "CONNECTING"
-    return None
 
 
 def sim_notice(old: Snapshot, new: Snapshot):
@@ -173,6 +154,7 @@ class Reports:
         """Initial observations and policy changes establish a baseline, never replay a bill."""
         steps = limits(settings)
         changed = False
+        usage = None
         if new.iccid:
             binding = hashlib.sha256(
                 json.dumps((new.source, new.device, new.iccid)).encode()
@@ -182,12 +164,22 @@ class Reports:
         if (binding and binding != self.state.get("binding")) or (
             new.sim == "absent" and (old is None or old.sim != "absent")
         ):
+            if new.iccid and binding != self.state.get("binding"):
+                # A replacement card establishes its own baseline, even if already connected.
+                old = None
             while self.queue:
                 self._drop(0, "模组或 SIM 已变更")
             self.state["binding"] = binding
             changed = True
         if new.sim == "ready" and new.usage_period:
-            identity = (new.source, new.device, new.iccid, new.usage_period, steps)
+            identity = (
+                new.source,
+                new.device,
+                new.iccid,
+                new.usage_period,
+                steps,
+                settings.get("hard"),
+            )
             scope = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
             used = new.rx + new.tx
             current = next((s for s in reversed(steps) if used >= s.amount), None)
@@ -211,7 +203,7 @@ class Reports:
                 # The modem must confirm the cutoff before we announce a suspended session.
                 self.state["high"] = current.amount
                 if old is not None:
-                    self._push(current.label, usage_payload(current, used, settings))
+                    usage = (current.label, usage_payload(current, used, settings))
                 changed = True
         if old is not None and (notice := sim_notice(old, new)):
             self._push(*notice)
@@ -227,7 +219,23 @@ class Reports:
                 },
             )
             changed = True
+        if usage:
+            self._push(*usage)
         return changed
+
+    def connectivity(self, snapshot):
+        """Called only on an explicit, interface-bound positive check or its Mock equivalent."""
+        if snapshot.connected and snapshot.reachable is True:
+            self._push(
+                "CONNECTIVITY_DETECTED",
+                {
+                    "event_string": "EVT_LTE_Event",
+                    "event": "EVENT_CONNECTIVITY_DETECTED",
+                    "state": state(snapshot),
+                },
+            )
+            return True
+        return False
 
     def expire(self):
         dropped = False

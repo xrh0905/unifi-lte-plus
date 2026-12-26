@@ -104,6 +104,31 @@ class ConsoleTest(unittest.IsolatedAsyncioTestCase):
         async with self.client.get(self.url + "/api/oled") as r:
             self.assertFalse((await r.json())["locating"])
 
+    async def test_set_inform_is_local_admin_only_and_persistent(self):
+        a = self.lab.agent
+        body = {"url": "set-inform http://controller.example:8080/inform"}
+        self.assertEqual((await self.post("set-inform", body)).status, 401)
+        await self.login()
+        headers = {"Origin": self.url}
+        self.assertEqual(
+            (await self.client.post(self.url + "/api/set-inform", headers=headers, json=body)).status,
+            403,
+        )
+        for invalid in ({}, {"url": "http://localhost/"}, {"url": "foo", "extra": 1}):
+            self.assertEqual((await self.post("set-inform", invalid)).status, 400)
+        a.wake.clear()
+        self.assertEqual((await self.post("set-inform", body)).status, 200)
+        self.assertTrue(a.wake.is_set() and a.force_inform)
+        self.assertIn("controller.example", a.file.read_text())
+        self.assertEqual(a.public()["inform_url"], "http://controller.example:8080/inform")
+        async with self.client.get(self.url + "/api/diagnostics") as r:
+            self.assertNotIn("controller.example", await r.text())
+        self.assertEqual((await self.post("set-inform", {"url": None})).status, 200)
+        self.assertIsNone(a.manual)
+        self.assertNotIn("controller.example", a.file.read_text())
+        a.standalone = True
+        self.assertEqual((await self.post("set-inform", body)).status, 403)
+
     async def test_advancing_usage_requires_the_current_step(self):
         await self.login()
         a = self.lab.agent

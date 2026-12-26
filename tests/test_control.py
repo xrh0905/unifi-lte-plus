@@ -79,6 +79,7 @@ class Control(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(a.status, state)
             self.assertEqual(a.interval, 10)
             self.assertEqual(seen[0]["model"], "ULTEPEU")
+            self.assertEqual(seen[0]["version"], "7.0.110.16137")
             self.assertEqual(seen[0]["netmask"], "255.255.255.255")
             self.assertEqual(seen[0]["if_table"][0]["netmask"], str(LAN.network.netmask))
             self.assertNotIn("mbb", seen[0])
@@ -157,6 +158,16 @@ class Control(unittest.IsolatedAsyncioTestCase):
         await a.handle({"_type": "cmd", "cmd": "unknown_sensitive"}, LAN.gateway)
         self.assertNotIn("unknown_sensitive", str(a.journal.entries))
 
+    async def test_same_builtin_version_does_not_record_an_upgrade(self):
+        a = self.a
+        await a.handle(MGMT, LAN.gateway)
+        a.wake.clear()
+        revision = a.journal.revision
+        await a.handle({"_type": "upgrade", "version": FIRMWARE}, LAN.gateway)
+        self.assertFalse(a.wake.is_set())
+        self.assertEqual(a.journal.revision, revision)
+        self.assertNotIn("firmware_version", agent(self.path).state)
+
     async def test_firmware_state_and_discovery(self):
         a = self.a
         msg = {"_type": "upgrade", "version": "7.0.123"}
@@ -189,7 +200,17 @@ class Control(unittest.IsolatedAsyncioTestCase):
             data = await asyncio.wait_for(loop.sock_recv(sock, 1500), 1)
             self.assertEqual(data[:2], r)
             self.assertEqual(len(data) - 4, int.from_bytes(data[2:4], "big"))
-            self.assertIn(b"ULTEPEU", data)
+            fields = {}
+            pos = 4
+            while pos < len(data):
+                size = int.from_bytes(data[pos + 1 : pos + 3], "big")
+                fields[data[pos]] = data[pos + 3 : pos + 3 + size]
+                pos += 3 + size
+            self.assertEqual(pos, len(data))
+            self.assertEqual(fields[12], b"ULTEPEU")
+            self.assertEqual(fields[3], b"IL.qca956x.v" + FIRMWARE.encode())
+            if data[0] == 2:
+                self.assertEqual(fields[27], FIRMWARE.encode())
             await asyncio.sleep(0.21)
         self.assertEqual(d.received, 2)
         d.datagram_received(b"\x01\0\0\0", ("203.0.113.5", 10001))

@@ -1,16 +1,50 @@
 # U-LTE Pro EU 7.0.110 固件对照
 
-本文根据本地参考包 `u-lte-emu-20261223.tar.zst` 内的 `u-lte-emu/rootfs` 整理。脚本默认位于 `etc/ltecfg`，版本来自 `usr/etc/.version`。除文件偏移外，地址为大端 ELF 虚拟地址。所列 `uiwwand` 代码为 MIPS32r2，`mcad`、`ubntbox`、`ultedisplayd` 等含 MIPS16 代码，函数指针最低位可表示指令模式。分析时未运行原机程序。
+本文根据本地参考包 `u-lte-emu-20261223.tar.zst` 内的 `u-lte-emu/rootfs` 整理。脚本默认位于 `etc/ltecfg`。除文件偏移外，地址为大端 ELF 虚拟地址。所列 `uiwwand` 代码为 MIPS32r2，`mcad`、`ubntbox`、`ultedisplayd` 等含 MIPS16 代码，函数指针最低位可表示指令模式。分析时未运行原机程序。
+
+## 控制器下发版本核对（2026-12-27）
+
+**官方镜像和本地参考镜像逐字节相同。** [站点记录](stage1.md)中用户发起升级后，项目的上报值从 `7.0.110` 变为 `7.0.110.16137`。Mock 和 SIM7600 各自保存的目标版本均为后者，来源均为控制器。项目只保存目标版本，本次按该版本从[官方下载页](https://ui.com/download/software/u-lte-pro)另行取包核对。
+
+| 证据 | 核对结果 |
+|---|---|
+| [官方发布记录](https://fw-update.ui.com/api/firmware/348e6514-2b72-4bbb-b8e9-d42e8e714f6d) | ULTE 正式版 `v7.0.110+16137`，2025-03-25 发布。 |
+| 两份镜像 | 均为 9,375,777 字节，SHA-256 均为 `b9a5dd4880c77ae3d82b2cc9c2135a282c7f3c93c916459198a88ac6e303950a`，与官方记录一致。 |
+| 镜像头和根文件系统 | `UBNT` 头记录 `IL.qca956x.v7.0.110+16137.250220.1055`。根文件系统的 `usr/etc/.version` 为 `7.0.110`，`usr/etc/.build` 为 `16137`。 |
+| 解包对照 | 内核及内嵌 CPIO 与参考包中的对应原始数据逐字节相同。对照 `rootfs` 目录，846 个普通文件的路径和内容、452 个符号链接的路径和目标全部一致。比较链接目标时去掉 CPIO 末尾的 NUL。 |
+
+[官方说明](https://community.ui.com/releases/UniFi-LTE-7-0-110/50111354-af4e-4385-a4e0-851adc93db84)仅提到设备稳定性改善。本地参考已包含这一构建，纳管、SIM PIN、LTE 状态机、用量、事件、GRE 和 OLED 均无新增差异。两份相同镜像无法说明相对更早版本的稳定性改动。
+
+**已修复**　默认发现报文、普通 inform 和事件 inform 统一使用 `7.0.110.16137`。已保存的控制器版本仍优先。收到与当前上报值相同的升级指令时，保留原版本来源，不重复记录模拟升级。
+
+**待验证**　站点日志没有记录控制器判定可升级的原因。下次在隔离站点使用全新 Mock 状态，核对首次发现、纳管和重启后是否仍提示升级。若后续收到不同构建，先比对官方摘要和镜像，再分析有变化的脚本与程序。管理页可进一步区分参考版本、实际上报值和版本来源。
 
 ## 如何复核
+
+在仓库根目录用 Bash、GNU tar、zstd 和 xz 复核。`cmp` 成功时无输出，退出码为 0。以下偏移仅用于上表中的确切构建，最后一条命令应输出内嵌 CPIO 的 SHA-256 `dd920b96151fb819c7d630627be772d2cacb4a9bb4af5983e50dcee26b688823`。
+
+```bash
+set -euo pipefail
+mkdir -p .local/firmware
+dir=$(mktemp -d .local/firmware/ULTE-7.0.110.16137.XXXXXX)
+name=IL.qca956x_7.0.110+16137.250220.1055.bin
+curl -fsSL --proto '=https' "https://dl.ui.com/unifi/firmware/ULTE/7.0.110.16137/$name" -o "$dir/$name"
+tar --zstd -xOf u-lte-emu-20261223.tar.zst --occurrence=1 "u-lte-emu/$name" > "$dir/reference.bin"
+sha256sum "$dir/$name" "$dir/reference.bin"
+cmp "$dir/$name" "$dir/reference.bin"
+dd if="$dir/$name" iflag=skip_bytes,count_bytes skip=337042 count=9038463 bs=1M status=none |
+  xz -dc --format=lzma | tail -c +$((0x3a8cc0+1)) | xz -dc --format=lzma --single-stream | sha256sum
+```
+
+核对版本、兼容规则和上报行为时，已导入 OLED 素材可跳过第二条命令。
 
 ```bash
 uv run --frozen python -m tools.verify_firmware u-lte-emu-20261223.tar.zst
 uv run --frozen unifi-lte-plus import-oled u-lte-emu-20261223.tar.zst
-uv run --frozen python -W error -m unittest tests.test_firmware
+uv run --frozen python -W error -m unittest tests.test_firmware tests.test_control tests.test_events
 ```
 
-[校验器](../tools/verify_firmware.py)核对 15 个文件的 SHA-256 和可直接提取的状态表、信号文字与阈值、硬限预留量。[回归测试](../tests/test_firmware.py)覆盖事件顺序、字段类型、时间边界和选定画面的像素摘要。下文列出静态分支，控制器与 SIM7600 上的观察结果见[阶段二记录](stage2.md)。
+[校验器](../tools/verify_firmware.py)核对 16 个文件的 SHA-256，用版本和构建号复核默认上报值，并检查状态表、信号文字与阈值、硬限预留量。[回归测试](../tests/test_firmware.py)覆盖事件顺序、字段类型、时间边界和选定画面的像素摘要。下文列出静态分支，控制器与 SIM7600 上的观察结果见[阶段二记录](stage2.md)。
 
 | 环节 | 代码落点 | v1.0.0 行为 |
 |---|---|---|

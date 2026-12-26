@@ -153,6 +153,7 @@ class EventTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(a.public()["reports"]["acknowledged"], 1)
             for event in seen:
                 self.assertTrue(event["inform_as_notif"])
+                self.assertEqual(event["version"], a.firmware)
                 self.assertEqual(event["notif_reason"], "event")
                 self.assertEqual(event["notif_payload"]["used"], "2.0 GB")
                 self.assertEqual(event["lte_state"], "ready")

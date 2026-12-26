@@ -442,7 +442,7 @@ class Agent:
                     r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,5}(?:-[A-Za-z0-9.]{1,32})?(?:\.[0-9]{1,10})?(?:\+[A-Za-z0-9.-]{1,32})?",
                     version,
                 ):
-                    if self.state.get("firmware_version") != version:
+                    if self.firmware != version:
                         self.state.update(firmware_version=version, firmware_source="controller")
                         save(self.file, self.state)
                         self.journal.record("UniFi", f"模拟固件更新 · 上报版本 {version}")

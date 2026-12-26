@@ -13,6 +13,7 @@ from ulte import FIRMWARE, firmware, oled
 ROOT = "u-lte-emu/rootfs/"
 HASHES = {
     "usr/etc/.version": "a528e37371630fa3cef2690962d1b9f248df195404294142e515ae0ea2cbe520",
+    "usr/etc/.build": "4bbeae30c1a5c15460dc937a627ddce9a15de5ceeba918228c98879fe355ec83",
     "usr/etc/default-e612.cfg": "e3268e8cc5469c931c6d405574d974661716407e7700c080e8a98c1e3e6f014f",
     "usr/etc/syswrapper.sh": "4166afe54b037a9fd2da2330aeff88b34349eef16a29373d68eed8512f5a20fa",
     "usr/bin/ultedisplayd": "1812a7b42172e47485708617ae1018daacd2cd23da86885dbf7d50f51cc5a887",
@@ -77,11 +78,12 @@ def matrix(raw):
 
 def check(archive):
     data = samples(archive)
-    if (
-        data["usr/etc/.version"].strip().decode() != FIRMWARE
-        or HASHES[oled.DRIVER.removeprefix(ROOT)] != oled.SHA
-    ):
-        raise ValueError("firmware or driver version differs")
+    version = data["usr/etc/.version"].strip().decode("ascii")
+    build = data["usr/etc/.build"].strip().decode("ascii")
+    if f"{version}.{build}" != FIRMWARE:
+        raise ValueError("reported firmware differs from reference version and build")
+    if HASHES[oled.DRIVER.removeprefix(ROOT)] != oled.SHA:
+        raise ValueError("driver digest differs")
     if b"lte.1.status=" in data["usr/etc/default-e612.cfg"]:
         raise ValueError("e612 LTE default changed")
     raw = data["usr/bin/uiwwand"]

@@ -132,12 +132,12 @@ class Network:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def apply(self, tunnel):
+    async def apply(self, tunnel, *, shaping=None):
         data = asdict(tunnel) if tunnel else None
         if not self.inner:
             self.status = await self.lan.request(data)
         else:
-            self.status = await self._forward(data)
+            self.status = await self._forward(data, shaping or {})
         return self.status
 
     async def check_connectivity(self):
@@ -162,7 +162,7 @@ class Network:
         result = await self.inner.request({"check": True})
         return result.get("reachable") if valid() else None
 
-    async def _forward(self, data):
+    async def _forward(self, data, shaping):
         s = self.modem.read()
         ready = s.source == "sim7600" and s.connected and s.bearer and s.owned and s.interface and s.ip
         if not data or not ready:
@@ -191,7 +191,9 @@ class Network:
             if reply["state"] != "ready":
                 return reply
             self._outer = reply
-        status = await self.inner.request({**data, "uplink": uplink, "mtu": self._outer["mtu"]})
+        status = await self.inner.request(
+            {**data, "uplink": uplink, "mtu": self._outer["mtu"], "shaping": shaping}
+        )
         if status["state"] != "up":
             self._configured = None
             return status

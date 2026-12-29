@@ -41,6 +41,7 @@ class Sim7600:
         self._credentials = ("", "")
         self._active_profile = None
         self._activity = Activity()
+        self._saving_policy = {}
         self._paused = False
         self._limit = 0
         self._retry_at = self._failures = 0
@@ -65,6 +66,32 @@ class Sim7600:
 
     def read(self):
         return self._sample.radio
+
+    def shaping(self):
+        """Only request shaping for our own live bearer. Limits are in bytes."""
+        s = self.read()
+        policy = self._saving_policy
+        if (
+            not policy
+            or not s.owned
+            or not s.connected
+            or self._identity(self._sample.target) != self._binding
+        ):
+            return {}, []
+        triggers = []
+        if s.usage_period and 0 < policy["monthly"] <= s.rx + s.tx:
+            triggers.append("monthly")
+        if self._activity.exceeds(policy["activity"]):
+            triggers.append("activity")
+        return policy if triggers else {}, triggers
+
+    def confirm_saving(self, active):
+        """Publish kernel readback without counting another modem sample."""
+        s = self.read()
+        if s.saving != active:
+            self._sample = replace(self._sample, radio=replace(s, saving=active))
+            for sink in tuple(self._listeners):
+                sink(self.read())
 
     def subscribe(self, sink):
         self._listeners.add(sink)
@@ -99,7 +126,16 @@ class Sim7600:
                 sample.stats[2] - previous.stats[2],
                 max(0, sample.stats[1] - previous.stats[1]),
             )
-        new = replace(new, failover=self._activity.active)
+        saving = None
+        if self.managed_data:
+            saving = bool(
+                old.saving
+                and not changed
+                and owned
+                and new.connected
+                and (new.interface, new.ip) == (old.interface, old.ip)
+            )
+        new = replace(new, failover=self._activity.active, saving=saving)
         if changed or (new.sim, new.retries, new.registration) != (
             old.sim,
             old.retries,
@@ -317,6 +353,7 @@ class Sim7600:
             disabled = settings.get("enabled") is False or settings.get("profile_enabled") is False
             if self.managed_data and (not settings or disabled):
                 self._set_policy(None)
+                self._saving_policy = {}
                 self._credentials = ("", "")
                 self._limit = 0
                 if not settings:
@@ -327,18 +364,19 @@ class Sim7600:
                 return state if not state.bearer and self._sample.target else None
             if not settings:
                 return state if sample.target else None
+            saving = {
+                "monthly": settings.get("monthly_limit", 0),
+                "activity": settings.get("activity_limit", 0),
+                "tx": settings.get("throttle_tx", 0),
+                "rx": settings.get("throttle_rx", 0),
+            }
             if (
                 disabled
                 or settings.get("unparsed")
-                or any(
-                    settings.get(k)
-                    for k in (
-                        "monthly_limit",
-                        "activity_limit",
-                        "throttle_rx",
-                        "throttle_tx",
-                    )
+                or (
+                    any(saving.values()) and not (self.managed_data and settings.get("profile_enabled"))
                 )
+                or (saving["monthly"] and not self.meter)
                 or (
                     any(settings.get(k) for k in ("username_configured", "password_configured"))
                     and (
@@ -385,6 +423,7 @@ class Sim7600:
                     self._set_policy(None)
                     return None
                 self._set_policy(profile)
+                self._saving_policy = saving if saving["tx"] or saving["rx"] else {}
                 limit = cutoff(settings.get("hard", 0))
                 if limit != self._limit:
                     self._limit = limit
@@ -394,9 +433,13 @@ class Sim7600:
                     return state
                 if not state.owned or not state.connected or profile != self._active_profile:
                     return None
+            else:
+                self._saving_policy = {}
             if not sample.target or not state.enabled:
                 return None
-            if (self._limit or settings.get("soft", 0) > 0) and not state.usage_period:
+            if (self._limit or settings.get("soft", 0) or saving["monthly"]) and not state.usage_period:
+                return None
+            if saving["activity"] and not self._sample.stats:
                 return None
             if apn and (
                 apn != state.apn

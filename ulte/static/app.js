@@ -138,6 +138,7 @@ function settings(p, m, usageKnown) {
   if (!p) return;
   const enabled = (x) => (x == null ? '—' : x ? '开启' : '关闭');
   const limit = (x) => (x == null ? '—' : x > 0 ? bytes(x) : '未启用');
+  const rate = (x) => x > 0 ? x + ' kbit/s' : '不限速';
   table('profile', {
     APN: p.apn || '自动',
     认证方式: p.auth || '未指定',
@@ -150,6 +151,12 @@ function settings(p, m, usageKnown) {
     ...(p.hard > 1024 ** 3 ? {实际停用点: quantity(p.hard - 100 * 1024 ** 2)} : {}),
     账期起始日: '每月 ' + (p.startday || 1) + ' 日',
     阈值: p.soft > 0 && p.thresholds?.length ? p.thresholds.join(' / ') + ' %' : '—',
+    ...(p.monthly_limit || p.activity_limit || p.throttle_tx || p.throttle_rx ? {
+      月度节流阈值: limit(p.monthly_limit || 0),
+      活动节流阈值: limit(p.activity_limit || 0),
+      上行目标: rate(p.throttle_tx),
+      下行目标: rate(p.throttle_rx),
+    } : {}),
     漫游许可: enabled(p.roaming),
   });
   table('hardware', {
@@ -326,6 +333,32 @@ async function submitMobile(action, value = {}) {
     }
   }
 }
+function shapingStatus(shaping) {
+  if (!shaping) return {};
+  const {tx, rx, triggers, error} = shaping;
+  const reasons = {
+    cake_unavailable: 'CAKE 不可用',
+    queue_in_use: '已有自定义队列',
+    tc_unavailable: 'tc 不可用',
+    queues_unavailable: 'CAKE 和 TBF 不可用',
+  };
+  const rows = {};
+  if (!tx && !rx && !error) return rows;
+  rows.流量节省 = error ? '限速失败 · 等待重试'
+    : tx?.degraded || rx?.degraded ? '已启用 · 已降级' : '已启用';
+  if (triggers?.length) {
+    rows.触发原因 = triggers.map(x => x === 'monthly' ? '月度用量' : '活动用量').join('、');
+  }
+  for (const [direction, item] of [['上行', tx], ['下行', rx]]) {
+    if (!item) continue;
+    if (item.error) rows[direction + '状态'] = '目标速率未确认';
+    if (!item.algorithm) continue;
+    const method = item.algorithm === 'nftables' ? 'nftables 丢包限速' : item.algorithm.toUpperCase();
+    rows[direction + '限速'] = item.rate + ' kbit/s · ' + method;
+    if (item.degraded) rows[direction + '降级原因'] = reasons[item.reason] || item.reason;
+  }
+  return rows;
+}
 function render(s) {
   if (current?.control?.id !== s.control?.id) resetMobile();
   current = s;
@@ -425,6 +458,7 @@ function render(s) {
   table('tunnel', {
     外层对端: g.outer_peer,
     ...(g.wwan ? {'蜂窝出口': g.wwan, 'TCP MSS': g.mss} : {}),
+    ...shapingStatus(g.shaping),
     内层地址: g.local ? g.local + '/' + g.prefix : '—',
     内层对端: g.peer,
     MTU: g.mtu,

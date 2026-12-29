@@ -101,7 +101,12 @@ class Activity:
         self.total = 0
         self.active = False
         self.rx = self.tx = 0
+        self._prior = 0
         self.saving = False
+
+    def exceeds(self, limit):
+        """uiwwand compares the prior activity total, before adding the latest deltas."""
+        return 0 < limit < self._prior
 
     def update(self, now, delta_tx, delta_rx=0, activity_limit=0):
         while self.history and now - self.history[0][0] >= 60:
@@ -113,7 +118,8 @@ class Activity:
             self.active = True
         elif self.total <= 4096:
             self.active = False
-        self.saving = 0 < activity_limit < self.rx + self.tx
+        self._prior = self.rx + self.tx
+        self.saving = self.exceeds(activity_limit)
         if self.active:
             self.tx += delta_tx
             self.rx += delta_rx

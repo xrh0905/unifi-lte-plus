@@ -25,6 +25,9 @@ async def run():
             "lte.datalimit.hard": "2147483648",
             "lte.datalimit.soft": "1073741824",
             "lte.datalimit.threshold.1": "50",
+            "lte.datasaving.limit.monthly": "1700000000",
+            "lte.datasaving.throttle.tx": "128",
+            "lte.datasaving.throttle.rx": "512",
         }
         await lab.agent.handle(
             {
@@ -35,6 +38,11 @@ async def run():
             LAN.gateway,
         )
         await lab.agent.handle({"_type": "noop"}, LAN.gateway)
+        lab.agent.network.status["shaping"] = {
+            "triggers": ["monthly"],
+            "tx": {"rate": 128, "algorithm": "tbf", "degraded": True, "reason": "cake_unavailable"},
+            "rx": {"rate": 512, "algorithm": "nftables", "degraded": True, "reason": "queue_in_use"},
+        }
         browser = await pw.chromium.launch(executable_path=shutil.which("chromium"))
         page = await browser.new_page(viewport={"width": 1440, "height": 1150})
         errors = []
@@ -67,6 +75,9 @@ async def run():
         await expect(page.locator("#hardware")).to_contain_text("外置天线开启")
         await expect(page.locator("#hardware")).to_contain_text("PoE 直通关闭")
         await expect(page.locator("#limits")).to_contain_text("2.00 GiB")
+        await expect(page.locator("#limits")).to_contain_text("上行目标128 kbit/s")
+        for text in ("已降级", "月度用量", "CAKE 不可用", "已有自定义队列", "TBF", "nftables"):
+            await expect(page.locator("#tunnel")).to_contain_text(text)
         await expect(page.locator("#limitNotice")).to_be_visible()
         await expect(page.locator("#reportState")).to_have_text("等待事件")
         if lab.console.panel.ready:

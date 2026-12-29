@@ -37,6 +37,8 @@ uv run unifi-lte-plus run --interface enp4s0 --modem sim7600 \
 3. 下发后核对「UniFi 配置」和「数据会话」。外置天线和 PoE 直通显示控制器的开关值，SIM7600 不执行原机 GPIO 动作。通过 UniFi 或本机输入 PIN 前，请核实剩余次数。
 4. 要让 UDM 自动创建备用 WAN 隧道，请将设备接到该网关有本地接口的 LAN 或 VLAN。三层 inform 可以跨网段纳管，GRE 还取决于网关侧配置及双向 IP 协议 47。控制器地址和隧道外层对端可以不同。
 
+启用 `--managed-data` 后，UniFi 的 LTE 流量节省策略在月度用量或单次活动用量达到触发条件时自动限速。上下行分别优先使用 CAKE，缺少内核支持时降级为 TBF。接口已有自定义队列或无法使用 tc 时，改用 nftables 对超额转发流量丢包。WebUI 显示实际算法和降级原因。**所有限速方式都失败时仍保留转发，可能继续产生流量费用。** 详见[限速策略与排障](docs/stage2.md#lte-流量节省)。
+
 运行时文件、模组账期、纳管凭据、密码哈希及导入素材保存在当前目录的 `.local/`，不要共享该目录。实机与模拟模组使用独立的纳管状态。登录页提供密码恢复说明。按 Ctrl+C 停止，正常退出清理本项目的网络规则和自建会话，保留纳管状态。
 
 ```bash
@@ -73,7 +75,7 @@ unshare --user --map-root-user --net .venv/bin/python -W error -m tests.forward
 uv build
 ```
 
-浏览器测试使用 Chromium。网络测试需要支持用户命名空间、veth、GRE 和 nftables。默认测试不操作真实设备，缺少参考素材时跳过对应的画面检查。
+浏览器测试使用 Chromium。网络测试需要支持用户命名空间、veth、GRE 和 nftables。`tests.forward` 还需要 tc、CAKE 或 TBF、fq_codel 和 nft_limit。默认测试不操作真实设备，缺少参考素材时跳过对应的画面检查。
 
 ## 技术资料
 

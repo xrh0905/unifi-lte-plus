@@ -7,9 +7,11 @@ import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 from ulte.forward import PREF, ROUTES, TABLE, Forward
 from ulte.nethelper import DEV, IP, NFT, Endpoint, command
+from ulte.shaping import TC
 
 from .netns import isolated_pair
 
@@ -126,6 +128,70 @@ def traffic(remote, isp, tcp, port):
         assert server.wait(timeout=3) == 0
 
 
+def shaping(remote, gate, cfg, isp):
+    def apply(tx=0, rx=0):
+        result = gate.configure({**cfg, "shaping": {"tx": tx, "rx": rx}})
+        assert result["state"] == "up" and "error" not in result["shaping"], result
+        return result["shaping"]
+
+    def queue(name):
+        return next(
+            q for q in json.loads(command(TC, "-j", "qdisc", "show", "dev", name)) if q.get("root")
+        )
+
+    initial = apply(128, 256)
+    assert initial == apply(128, 256)
+    for key, name in (("tx", "wan0"), ("rx", DEV)):
+        kind = initial[key]["algorithm"]
+        assert kind in ("cake", "tbf") and queue(name)["kind"] == kind
+        assert initial[key]["degraded"] == (kind != "cake")
+    # The 20 KiB response has to pass the downlink queue.
+    started = time.monotonic()
+    traffic(remote, isp, True, 4480)
+    elapsed = time.monotonic() - started
+    assert elapsed > 0.4, elapsed
+    assert apply(0, 512)["rx"]["rate"] == 512
+    assert queue("wan0")["handle"] == "0:"
+    command(TC, "qdisc", "add", "dev", "wan0", "root", "handle", "abcd:", "fq_codel")
+    mixed = apply(128, 512)
+    assert mixed["tx"]["algorithm"] == "nftables" and mixed["tx"]["reason"] == "queue_in_use"
+    assert mixed["rx"]["algorithm"] == initial["rx"]["algorithm"]
+    # Feed a burst well above the token bucket capacity on the GRE to WAN path.
+    remote(
+        sys.executable,
+        "-c",
+        """
+import socket
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    for _ in range(200):
+        s.sendto(b'x'*1000, ('203.0.113.50', 4481))
+""",
+    )
+    rules = json.loads(command(NFT, "-j", "list", "chain", "inet", TABLE, "saving"))["nftables"]
+    assert any(
+        e["counter"]["packets"] > 0
+        for r in rules
+        if "rule" in r
+        for e in r["rule"]["expr"]
+        if "counter" in e
+    ), rules
+    assert apply() == {}
+    assert "limit rate" not in command(NFT, "list", "chain", "inet", TABLE, "saving")
+    assert queue("wan0")["handle"] == "abcd:" and queue(DEV)["handle"] == "0:"
+    command(TC, "qdisc", "del", "dev", "wan0", "root", "handle", "abcd:")
+    with patch("ulte.shaping.TC", "/no/tc"):
+        with patch("ulte.shaping.NFT", "/no/nft"):
+            result = gate.configure({**cfg, "shaping": {"tx": 128, "rx": 1024}})
+            assert result["state"] == "up" and result["shaping"]["error"] == "shaping_failed"
+            traffic(remote, isp, False, 4482)
+        limited = apply(128, 1024)
+        assert all(limited[d]["reason"] == "tc_unavailable" for d in ("tx", "rx"))
+        assert apply(128, 1024) == limited
+    assert apply(256)["tx"]["algorithm"] == initial["tx"]["algorithm"]
+    assert "limit rate" not in command(NFT, "list", "chain", "inet", TABLE, "saving")
+    print("shaping, rate update, nft fallback and foreign queue OK", initial, round(elapsed, 2))
+
+
 def test_forward(remote, pid, isp):
     cfg = {**CFG, "mtu": 1476, "uplink": UPLINK}
     endpoint = Endpoint("lab0", remote="10.12.34.1", transfer=(pid, TOKEN))
@@ -165,10 +231,14 @@ def test_forward(remote, pid, isp):
                     traffic(remote, isp, tcp, port)
             result = gate.configure(cfg)
             assert min(result["rx"], result["tx"]) >= 6
+            shaping(remote, gate, cfg, isp)
             print("GRE, SNAT, TCP/UDP, DNS, MSS OK", "split" if pid else "same", "namespace")
         finally:
             gate.clear()
         assert forwarding.read_text() == orig
+        assert all(
+            q["handle"] == "0:" for q in json.loads(command(TC, "-j", "qdisc", "show", "dev", "wan0"))
+        )
         assert TABLE not in command(NFT, "list", "tables")
         assert command(IP, "-4", "rule") == previous
     assert endpoint.configure(CFG)["state"] == "ready"

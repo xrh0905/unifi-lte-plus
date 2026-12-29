@@ -74,6 +74,12 @@ class Forwarding(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.net.apply(LINK))["state"], "up")
         self.assertEqual(self.net.lan.request.await_count, 2)
 
+    async def test_rate_changes_do_not_rebuild_the_tunnel(self):
+        for policy in ({}, {"tx": 128}, {"tx": 256, "rx": 512}, {}):
+            await self.net.apply(LINK, shaping=policy)
+            self.assertEqual(self.net.inner.request.call_args.args[0]["shaping"], policy)
+        self.net.lan.request.assert_awaited_once()
+
     async def test_probe_drops_reply_after_rebind(self):
         self.assertIsNone(await self.net.check_connectivity())
         await self.net.apply(LINK)

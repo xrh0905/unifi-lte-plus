@@ -114,6 +114,7 @@ class Agent:
         self._resolved = []
         self._expires = 0
         self._tunnel = None
+        self._shaping = {}
         self._probed = None
         self.radio = modem.read()
         self.reports = Reports(self.state.setdefault("reports", {}), journal)
@@ -251,13 +252,54 @@ class Agent:
         self.lte_configured = False
         self._tunnel = None
         self._probed = None
-        await self.network.apply(None)
+        await self._apply_network(None)
         if not await self.apply_profile({}):
             self.journal.record("LTE", "模组清除配置未确认")
         self._expires = 0
         self.transition("pending")
         self.journal.record("UniFi", "Forget · 已清除纳管凭据和隧道配置")
         self.interval = 5
+
+    async def _apply_network(self, tunnel):
+        if not getattr(self.modem, "managed_data", False):
+            return await self.network.apply(tunnel)
+        before = self.modem.read()
+        policy, triggers = self.modem.shaping() if tunnel else ({}, [])
+        if policy:
+            result = await self.network.apply(tunnel, shaping=policy)
+        else:
+            result = await self.network.apply(tunnel)
+        shaping = dict(result.get("shaping", {}))
+        current = self.modem.read()
+        same = (
+            current.generation == before.generation
+            and current.owned
+            and current.connected
+            and (current.interface, current.ip) == (before.interface, before.ip)
+        )
+        if policy:
+            shaping["triggers"] = triggers
+            if not same or result["state"] != "up":
+                shaping["error"] = "shaping_failed"
+            for direction in ("tx", "rx"):
+                item = shaping.get(direction, {})
+                if policy[direction] != item.get("rate", 0):
+                    shaping["error"] = "shaping_failed"
+                    shaping[direction] = {**item, "error": "rate_unconfirmed"}
+            result["shaping"] = shaping
+        self.modem.confirm_saving(bool(same and policy and not shaping.get("error")))
+        if self._shaping != shaping:
+            self._shaping = shaping
+            details = []
+            for key, label in (("tx", "上行"), ("rx", "下行")):
+                item = shaping.get(key, {})
+                if item.get("algorithm"):
+                    note = f" · 已降级 ({item['reason']})" if item["degraded"] else ""
+                    details.append(f"{label} {item['rate']} kbit/s {item['algorithm']}{note}")
+            if shaping.get("error"):
+                details.append("限速失败，等待重试")
+            self.journal.record("LTE", " · ".join(details) or "已解除限速")
+        return result
 
     async def configure(self):
         """Reconcile desired state on startup, changes and retry. Never ACK failed work."""
@@ -274,12 +316,14 @@ class Agent:
         settings = self.state.get("desired_settings")
         if settings and settings.get("unparsed"):
             failure = "invalid_lte_settings"
-        result = await self.network.apply(t)
+        if not failure and settings is not None and not await self.apply_profile(settings):
+            failure = "modem_not_confirmed"
+        result = await self._apply_network(t)
         self._tunnel = t
         if result["state"] == "error":
             failure = result["error"]
-        if not failure and settings is not None and not await self.apply_profile(settings):
-            failure = "modem_not_confirmed"
+        elif not failure and result.get("shaping", {}).get("error"):
+            failure = "shaping_failed"
         if failure:
             self.state["config_error"] = failure
             self.transition("config_error", failure)
@@ -573,6 +617,23 @@ class Agent:
         except PROTOCOL_ERRORS as exc:
             reports.failed(item, type(exc).__name__)
 
+    async def _maintain_network(self):
+        previous = self.network.status["state"]
+        current = await self._apply_network(self._tunnel)
+        await self.check_new_session()
+        if previous != current["state"]:
+            self.journal.record("GRE", current["state"])
+        failure = current.get("error") or current.get("shaping", {}).get("error")
+        pending = self.state.get("config_error")
+        if failure:
+            if pending != failure and pending != "invalid_lte_settings":
+                self.state["config_error"] = failure
+                self.transition("config_error", failure)
+                save(self.file, self.state)
+        elif pending and (previous != current["state"] or pending == "shaping_failed"):
+            await self.configure()
+            self.wake.set()
+
     async def maintenance(self):
         while True:
             await asyncio.sleep(3)
@@ -587,18 +648,7 @@ class Agent:
                         self.wake.set()
                     continue
                 if self._tunnel:
-                    previous = self.network.status["state"]
-                    current = await self.network.apply(self._tunnel)
-                    await self.check_new_session()
-                    if previous != current["state"]:
-                        self.journal.record("GRE", current["state"])
-                        if current["state"] == "error":
-                            self.state["config_error"] = current["error"]
-                            self.transition("config_error", current["error"])
-                            save(self.file, self.state)
-                        elif self.state.get("config_error"):
-                            await self.configure()
-                            self.wake.set()
+                    await self._maintain_network()
 
     async def run(self):
         await self.configure()

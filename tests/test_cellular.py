@@ -22,7 +22,7 @@ from ulte.modem import PinCheck, Snapshot
 from ulte.payload import lte_fields
 
 from .lab import LAN, TEST_PASSWORD, Lab
-from .test_control import MGMT
+from .test_control import CFG, MGMT
 
 MODEM_PATH = "/modem/0"
 SIM = "/sim/0"
@@ -275,6 +275,115 @@ class Hardware(unittest.IsolatedAsyncioTestCase):
         await m._reconcile()
         self.assertEqual(self.bus.calls.count("DeactivateConnection"), 2)
         self.assertTrue(m.read().connected and not m.read().owned)
+
+    async def test_saving_thresholds_and_quota(self):
+        m = Sim7600(UID, bus=self.bus, managed_data=True, usage_file=self.root / "saving.json")
+        self.addAsyncCleanup(m.close)
+        stats = self.bus.bearer["Stats"]
+        stats.update({"start-date": int(datetime.now().timestamp()), "rx-bytes": 0, "tx-bytes": 0})
+        cfg = {
+            "profile_enabled": True,
+            "activity_limit": 8192,
+            "monthly_limit": 8200,
+            "throttle_tx": 128,
+            "throttle_rx": 512,
+            "hard": 8300,
+        }
+        self.assertIsNone(await m.configure(cfg))
+        await m._reconcile()
+        self.assertIsNotNone(await m.configure(cfg))
+        stats["tx-bytes"] = 8192
+        await m.refresh()
+        stats["rx-bytes"] = 1
+        await m.refresh()
+        self.assertEqual(m.shaping(), ({}, []))
+        await m.refresh()
+        self.assertEqual(m.shaping()[1], ["activity"])
+        stats["rx-bytes"] = 8
+        await m.refresh()
+        self.assertEqual(m.shaping()[1], ["monthly", "activity"])
+        self.assertFalse(m.read().saving)
+        m.confirm_saving(True)
+        stats["tx-bytes"] = 0
+        self.assertTrue((await m.refresh()).saving)
+        self.assertEqual(m.shaping()[1], ["monthly"])
+        stats["rx-bytes"] = 108
+        self.assertEqual((await m.refresh()).scene, "quota")
+        self.assertEqual(m.shaping(), ({}, []))
+        self.assertEqual(lte_fields(m.read())["lte_saving"], "0")
+
+    async def test_controller_saving_readback_failure_recovery_and_removal(self):
+        m = Sim7600(UID, bus=self.bus, managed_data=True, usage_file=self.root / "saving.json")
+        self.addAsyncCleanup(m.close)
+        self.bus.bearer["Stats"]["start-date"] = int(datetime.now().timestamp())
+        await m.refresh()
+        lab = await self.enterAsyncContext(Lab(modem=m))
+        a = lab.agent
+        await a.handle(MGMT, LAN.gateway)
+        cfg = CFG["system_cfg"].split("lte.simpin")[0] + "lte.1.status=enabled"
+        await a.handle({**CFG, "system_cfg": cfg}, LAN.gateway)
+        await m._reconcile()
+        await a.configure()
+        self.assertEqual(a.state["applied"], "2")
+        failure = True
+
+        async def apply(tunnel, *, shaping=None):
+            readback = {}
+            if shaping:
+                self.assertEqual((shaping["tx"], shaping["rx"]), (128, 0))
+                readback = (
+                    {"error": "shaping_failed"}
+                    if failure
+                    else {
+                        "tx": {
+                            "algorithm": "tbf",
+                            "rate": 128,
+                            "degraded": True,
+                            "reason": "cake_unavailable",
+                        }
+                    }
+                )
+            a.network.status = {"state": "up", "shaping": readback}
+            return a.network.status
+
+        a.network.apply = apply
+        saving = cfg + "\nlte.datasaving.limit.monthly=17\nlte.datasaving.throttle.tx=128"
+        await a.handle({**CFG, "cfgversion": "3", "system_cfg": saving}, LAN.gateway)
+        self.assertEqual(a.state["config_error"], "shaping_failed")
+        self.assertEqual(a.state["applied"], "2")
+        self.assertEqual(lte_fields(a.radio)["lte_saving"], "0")
+        failure = False
+        await a._maintain_network()
+        self.assertEqual(a.state["applied"], "3")
+        self.assertEqual(a.payload.build(a, "test")["lte_saving"], "1")
+        status = lab.console.snapshot()["tunnel"]["shaping"]
+        self.assertEqual(status["triggers"], ["monthly"])
+        self.assertTrue(status["tx"]["degraded"])
+        revision = a.journal.revision
+        await a._maintain_network()
+        self.assertEqual(revision, a.journal.revision)
+        failure = True
+        await a._maintain_network()
+        self.assertEqual(a.state["config_error"], "shaping_failed")
+        self.assertEqual(a.network.status["shaping"]["tx"]["error"], "rate_unconfirmed")
+        self.assertFalse(a.radio.saving)
+        failure = False
+        await a._maintain_network()
+        self.assertNotIn("config_error", a.state)
+        self.assertTrue(a.radio.saving)
+        with patch("ulte.cellular.reader.time") as clock:
+            clock.time.return_value = datetime.now().timestamp() + 32 * 86400
+            await m.refresh()
+            await a._maintain_network()
+            self.assertFalse(a.radio.saving)
+            self.assertFalse(a.network.status["shaping"])
+            self.bus.bearer["Stats"]["tx-bytes"] += 17
+            await m.refresh()
+            await a._maintain_network()
+            self.assertTrue(a.radio.saving)
+        await a.handle({**CFG, "cfgversion": "4", "system_cfg": cfg}, LAN.gateway)
+        self.assertEqual(lte_fields(a.radio)["lte_saving"], "0")
+        self.assertEqual(self.bus.calls.count("AddAndActivateConnection2"), 1)
 
     async def test_wwan_activity_tracks_tx_and_expires(self):
         await self.m.refresh()

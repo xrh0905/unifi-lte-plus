@@ -10,10 +10,12 @@ from pathlib import Path
 
 if __package__:
     from .nethelper import DEV, IP, NFT, Tunnel, command, ip_json, serve
+    from .shaping import Shaper
 else:
     # The installed helper is started using python3 -I -S, without site packages.
     sys.path.append(str(Path(__file__).resolve().parent))
     from nethelper import DEV, IP, NFT, Tunnel, command, ip_json, serve
+    from shaping import Shaper
 
 TABLE = "ulte_wwan"
 ROUTES = "47600"
@@ -60,7 +62,9 @@ add rule inet {TABLE} input iifname "{DEV}" ip daddr {t.local} icmp type echo-re
 add rule inet {TABLE} input iifname "{DEV}" counter drop
 add rule inet {TABLE} input iifname "{wwan}" ct state established,related accept
 add rule inet {TABLE} input iifname "{wwan}" counter drop
+add chain inet {TABLE} saving
 add chain inet {TABLE} transit {{ type filter hook forward priority -310; policy accept; }}
+add rule inet {TABLE} transit jump saving
 add rule inet {TABLE} transit {fwd} {clamp}
 add rule inet {TABLE} transit {rev} {clamp}
 add rule inet {TABLE} transit {fwd} ct state new,established,related counter accept
@@ -93,6 +97,7 @@ class Forward:
         self.undo = []
         self.saved = {}
         self.guarded = False
+        self.shaper = None
 
     def _link(self):
         for link in ip_json("-d", "-s", "link", "show"):
@@ -119,6 +124,9 @@ class Forward:
     def clear(self):
         # Drop the input interface before changing routing or removing guards.
         self.current = None
+        if self.shaper:
+            self.shaper.clear()
+            self.shaper = None
         if self._link():
             command(IP, "link", "del", "dev", DEV)
         if self.saved:
@@ -254,6 +262,8 @@ class Forward:
         link = self._link()
         if not link:
             raise ValueError("tunnel_missing")
+        cfg = dict(cfg)
+        shaping = cfg.pop("shaping", {})
         t = Tunnel.create(cfg["local"], str(cfg["prefix"]), cfg["peer"])
         if self.current is None:
             if "UP" in link["flags"]:
@@ -271,8 +281,19 @@ class Forward:
         ):
             raise ValueError("wwan_changed")
         stats = link["stats64"]
+        if not self.shaper:
+            self.shaper = Shaper(
+                TABLE,
+                self.token,
+                self.wwan,
+                {
+                    "tx": (self.wwan, self.wwan_index, dev["mtu"]),
+                    "rx": (DEV, link["ifindex"], link["mtu"]),
+                },
+            )
         return {
             "state": "up",
+            "shaping": self.shaper.apply(shaping),
             "mode": "forward",
             "interface": DEV,
             "wwan": self.wwan,

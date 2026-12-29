@@ -54,7 +54,22 @@ uv run --frozen unifi-lte-plus run --interface eth1 --modem sim7600 \
 - 维护会话使用 [AddAndActivateConnection2](https://networkmanager.dev/docs/api/latest/gdbus-org.freedesktop.NetworkManager.html)，以设备对象、设备 ID 和 SIM ID 限定。使用易失配置，绑定 D-Bus 客户端，关闭自动连接、IPv6、默认路由及自动 DNS。NM 的 [IPv4 路由表](https://networkmanager.dev/docs/api/latest/settings-ipv4.html)为 7600。程序只断开自己创建的连接。本机手动断开暂停自动重连，重新连接或策略改变后恢复。
 - 对明确 APN，核对实际 APN 与漫游权限。MM 省略漫游属性时，核对当前设备和 SIM 后读取 NM 的 [home-only](https://networkmanager.dev/docs/api/latest/settings-gsm.html)。自动 APN 使用本地网络。新策略或掉线触发重新拨号，失败按指数间隔退避。
 - `lte-set-profile` 是临时覆盖，下一次 `setparam` 恢复站点配置。本机手动会话可使用账号和密码。控制器的 PAP、CHAP、PAP-CHAP 按 [NM 移动宽带实现](https://github.com/NetworkManager/NetworkManager/blob/main/src/core/devices/wwan/nm-modem-broadband.c)映射为允许的认证方式，核对 NM 设置和 MM 承载回读。仅有 PPP 接口时不确认 QMI 或 MBIM 会话。账号和密码不写入项目配置，冷启动需要凭据时请求重发。
-- 配置中的外置天线、PoE 直通保存在「UniFi 配置」。两项在原板驱动 GPIO，SIM7600 上跳过硬件动作。若出现 `modem_not_confirmed`，先检查锁状态、会话所有者、APN、漫游、认证和计量。服务保留旧的应用版本直到回读一致。实机暂未实现 CAKE 流量整形，非零限速策略保持未确认。
+- 配置中的外置天线、PoE 直通保存在「UniFi 配置」。两项在原板驱动 GPIO，SIM7600 上跳过硬件动作。若出现 `modem_not_confirmed`，先检查锁状态、会话所有者、APN、漫游、认证和计量。服务保留旧的应用版本直到回读一致。
+
+## LTE 流量节省
+
+启用 `--managed-data` 并由 UniFi 启用 LTE 配置文件后，程序根据 MM 的收发字节数判断是否限速。计量有采样延迟。以下两项任一满足即可触发，缺省或为零的阈值不参与判断。
+
+| UniFi 字段 | 触发条件 |
+|---|---|
+| `lte.datasaving.limit.monthly` | 当前 SIM 账期的上下行总量达到指定字节数。重拨保留账期用量。 |
+| `lte.datasaving.limit.activity` | 本次活动截至上次采样的上下行累计量超过指定字节数。最近 60 秒上行达到 8192 字节开始活动，降至 4096 字节或以下结束。 |
+
+`lte.datasaving.throttle.tx` 控制当前 WWAN 出口，`lte.datasaving.throttle.rx` 控制 `ulte-gre` 出口。单位为 kbit/s，零或缺省表示该方向不限速。触发条件全部解除时撤销限速。达到硬上限时仍优先停用数据会话。
+
+程序在 WWAN 网络命名空间内逐方向选择算法。优先使用 `sch_cake`，不可用时改用 `sch_tbf`。这两种方式作用于整个接口出口。已有自定义队列或无法挂载队列时，保留原队列，在 `inet ulte_wwan` 的 `saving` 链用 `nft_limit` 仅限制 GRE 与 WWAN 之间的转发流量。超额丢包可能引起重传。策略变化或重建会话时重新选择算法。
+
+在 WebUI 核对上下行目标、实际算法和降级原因，也可在蜂窝命名空间内运行 `tc -j qdisc show` 和 `nft list chain inet ulte_wwan saving`。登录后的 `/api/status` 在 `tunnel.shaping` 返回触发原因及生效方向的 `rate`、`algorithm`、`degraded` 和 `reason`。成功回读所有请求方向后，UniFi 收到 `lte_saving="1"`，OLED 显示限速。若出现 `shaping_failed`，服务保留转发并定期重试，可能继续产生超额费用。检查内核模块、tc、nftables 和接口队列后再核对状态。
 
 ## UniFi 与显示
 
